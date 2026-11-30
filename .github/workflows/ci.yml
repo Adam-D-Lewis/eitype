@@ -53,22 +53,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      # Build in the same manylinux container as the x86_64 release wheels, so
+      # the import test checks the libxkbcommon those wheels bundle
+      - name: Build Python bindings
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64-unknown-linux-gnu
+          manylinux: 2_34
+          args: --features python -i python3.12
+          before-script-linux: |
+            (apt-get update && apt-get install -y libxkbcommon-dev) || yum install -y libxkbcommon-devel || dnf install -y libxkbcommon-devel
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Install maturin
-        run: pip install maturin
-
-      - name: Build Python bindings
-        run: maturin build --features python
 
       - name: Test Python import
         run: |
