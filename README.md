@@ -10,6 +10,7 @@ A library and CLI tool for typing text using the Emulated Input (EI) protocol on
 - XDG RemoteDesktop portal support with session persistence
 - Direct socket connection support
 - Configurable delay between key events
+- Streaming text from stdin over a single session (`eitype -`)
 - Keyboard layout configuration via CLI or environment variables
 - **Python bindings** for use in Python applications
 - **Rust library** for integration into other Rust projects
@@ -80,9 +81,76 @@ eitype -P shift
 # Multiple texts
 eitype "First line" -k return "Second line"
 
+# Type stdin as it arrives (newlines are typed as Enter)
+printf 'hello\nworld\n' | eitype -
+
 # Verbose output
 eitype -v "Debug mode"
 eitype -vv "More debug"
+```
+
+## Streaming from stdin
+
+A lone `-` as a TEXT argument types stdin instead, as wtype does, until end of
+file, all over one EI session:
+
+```bash
+printf 'hello\nworld\n' | eitype -
+```
+
+- Text is typed as it arrives: eitype doesn't wait for a newline or for end of
+  file, so a long-running program can keep sending text through one session.
+  Newlines are typed as Enter.
+- `-` is typed at its place among the TEXT arguments, so
+  `eitype "Dear team," - "Thanks"` types the first text, then stdin, then the
+  last text. `-k` and `-P` still run after all TEXT arguments, and `-M`
+  modifiers stay held while stdin is typed.
+- A lone `-` no longer types a hyphen. To type one, send it through stdin:
+  `printf -- - | eitype -`.
+- Input must be UTF-8. On invalid UTF-8, eitype types everything before it and
+  then exits with an error.
+- The EI session stays open until eitype exits, and so does KDE's "Remote
+  control active" indicator. It no longer flickers on and off between
+  snippets, but it stays on for as long as eitype runs.
+- Throughout, including while waiting for input and during `-d` delays,
+  eitype keeps answering the compositor and follows keyboard layout switches
+  (unless `--layout-index` is given). If the compositor pauses the keyboard,
+  eitype sends nothing until it resumes, then carries on. This goes for TEXT,
+  `-k` and `-P` after `-` too. If input ends while the keyboard is paused and
+  nothing is left to type, eitype exits without waiting for it to resume.
+- If the compositor removes the keyboard or ends the session, eitype exits
+  with an error (status 1) straight away, even while waiting for input,
+  instead of reconnecting, which could bring the permission dialog back.
+  Input that hadn't been typed yet is not typed.
+
+### Keeping a session open with a FIFO
+
+To type text from several commands over one session, have eitype read a named
+pipe. A FIFO reports end of file as soon as its last writer closes it, so keep
+a writer open. Opening the FIFO read-write does that, and eitype then runs
+until it's killed:
+
+```bash
+mkfifo /tmp/eitype.fifo
+eitype - <> /tmp/eitype.fifo &
+
+echo "first snippet" > /tmp/eitype.fifo
+printf 'second snippet' > /tmp/eitype.fifo
+```
+
+Or hold the FIFO open with a separate writer, and close it to let eitype finish
+and exit cleanly:
+
+```bash
+mkfifo /tmp/eitype.fifo
+sleep infinity > /tmp/eitype.fifo &   # holds the FIFO open
+holder=$!
+eitype - < /tmp/eitype.fifo &
+
+echo "first snippet" > /tmp/eitype.fifo
+echo "second snippet" > /tmp/eitype.fifo
+
+kill "$holder"   # end of file: eitype types what's left, then exits
 ```
 
 ## Connection Methods
@@ -281,6 +349,17 @@ fn main() -> Result<(), EiTypeError> {
     Ok(())
 }
 ```
+
+`EiType::type_stream` types from a reader as data arrives, until end of file,
+keeping the EI connection serviced while it waits (this is what `eitype -`
+uses). Pass an unbuffered reader such as a `File` or `UnixStream`, not a
+`BufReader` or `StdinLock`. It can return with the keyboard paused, so run
+anything that follows it with `EiType::execute_action_serviced`, which keeps
+up with the server in the same way and waits for the keyboard to resume.
+
+Connecting fails with an error, rather than waiting indefinitely, if the
+compositor pauses the keyboard while eitype connects and doesn't resume it
+within 3 seconds.
 
 ## Development
 

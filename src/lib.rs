@@ -32,7 +32,7 @@
 //! higher level if you need coherent output.
 
 use log::{debug, error, info, trace, warn};
-use reis::ei::{self, handshake::ContextType, keyboard::KeyState};
+use reis::ei::{self, keyboard::KeyState};
 use reis::event::{DeviceCapability, EiEvent};
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
@@ -44,6 +44,13 @@ use xkbcommon::xkb;
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
+
+mod keystroke;
+mod session;
+mod stream;
+
+use keystroke::{tap_with, Direct, Keystroke, Tap};
+use session::{DeviceState, LayoutSource, SetupEvents};
 
 /// Global tokio runtime for portal connections.
 /// Using a single runtime avoids issues with zbus/DBus connection state
@@ -65,7 +72,10 @@ fn get_tokio_runtime() -> &'static tokio::runtime::Runtime {
 // ============================================================================
 
 /// Errors that can occur when using eitype
+///
+/// New variants may be added in minor releases, so match it with a wildcard arm.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum EiTypeError {
     /// Failed to connect to EI server
     #[error("Connection error: {0}")]
@@ -90,6 +100,10 @@ pub enum EiTypeError {
     /// Character not found in keymap
     #[error("Character not found in keymap: {0}")]
     CharNotFound(char),
+
+    /// Failed to read or decode streamed input (see [`EiType::type_stream`])
+    #[error("Input error: {0}")]
+    Input(String),
 }
 
 // ============================================================================
@@ -511,46 +525,16 @@ fn keysym_to_char(keysym: u32) -> Option<char> {
     }
 }
 
-/// Poll the EI connection for a KeyboardModifiers event to detect the active layout group.
-/// Uses a short timeout to avoid blocking if no modifiers event is pending.
-fn poll_for_layout_group(
-    poll_stream: &UnixStream,
-    event_iter: &mut impl Iterator<Item = Result<EiEvent, reis::Error>>,
-) -> Option<u32> {
-    use rustix::event::{poll, PollFd, PollFlags};
-    use rustix::time::Timespec;
+/// How long to wait after the keyboard resumes for the server's modifiers event,
+/// which carries the active layout group. In practice it arrives within a few
+/// milliseconds; if it doesn't arrive, eitype falls back to asking the desktop.
+const LAYOUT_GROUP_WAIT: Duration = Duration::from_millis(100);
 
-    let mut pollfd = [PollFd::new(poll_stream, PollFlags::IN)];
-
-    // Wait up to 100ms for modifiers event from compositor.
-    // The event arrives asynchronously from Mutter's main loop after the device is resumed.
-    // 100ms is generous — in practice it arrives within a few milliseconds.
-    // If it doesn't arrive, the active group is likely 0 (default layout).
-    let timeout = Timespec {
-        tv_sec: 0,
-        tv_nsec: 100_000_000, // 100ms
-    };
-    match poll(&mut pollfd, Some(&timeout)) {
-        Ok(n) if n > 0 => match event_iter.next() {
-            Some(Ok(EiEvent::KeyboardModifiers(mods))) => {
-                info!("Auto-detected active layout group: {}", mods.group);
-                Some(mods.group)
-            }
-            Some(Ok(other)) => {
-                debug!(
-                    "Got {:?} instead of KeyboardModifiers, using default",
-                    other
-                );
-                None
-            }
-            _ => None,
-        },
-        _ => {
-            debug!("No modifiers event received within timeout, using default layout 0");
-            None
-        }
-    }
-}
+/// How long connecting waits for the keyboard to resume if the server pauses
+/// it again after first resuming it. Connecting must not hang: whoever called
+/// it may type as soon as it returns, maybe long after the user has moved on.
+/// The public connect functions' docs and the README state this value.
+const CONNECT_RESUME_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Detect the active keyboard layout index using compositor-specific methods.
 /// Dispatches based on `$XDG_CURRENT_DESKTOP` and `$SWAYSOCK` environment variables.
@@ -946,6 +930,9 @@ fn connect_via_socket(path: &Path) -> Result<UnixStream, EiTypeError> {
 #[cfg_attr(feature = "python", pyclass)]
 pub struct EiType {
     connection: reis::event::Connection,
+    /// The EI socket, read after setup to keep up with server events
+    /// (see the `session` module).
+    context: ei::Context,
     device: reis::event::Device,
     keyboard: ei::Keyboard,
     /// xkb keymap + state, behind a lock so `EiType` can be `Send + Sync`
@@ -958,7 +945,13 @@ pub struct EiType {
     delay: Duration,
     held_modifiers: Vec<u32>,
     sequence: u32,
+    /// Serial of the most recent server event, sent back with requests.
+    serial: u32,
     layout_index: u32,
+    /// Where `layout_index` came from, and so whether server events may change it.
+    layout_source: LayoutSource,
+    /// Whether the keyboard device currently accepts events.
+    device_state: DeviceState,
     /// Track whether close() has been called to avoid double-close
     closed: bool,
 }
@@ -996,6 +989,9 @@ const _: fn() = || {
 
 impl EiType {
     /// Connect via the XDG RemoteDesktop portal (simple version, no token management)
+    ///
+    /// Fails if the server pauses the keyboard while connecting and doesn't
+    /// resume it within 3 seconds.
     pub fn connect_portal(config: EiTypeConfig) -> Result<Self, EiTypeError> {
         let (eitype, _token) = Self::connect_portal_with_token(config, None)?;
         Ok(eitype)
@@ -1005,6 +1001,9 @@ impl EiType {
     ///
     /// If `restore_token` is provided and valid, the portal will skip the authorization dialog.
     /// Returns the EiType instance and optionally a new restore token to save for future use.
+    ///
+    /// Fails if the server pauses the keyboard while connecting and doesn't
+    /// resume it within 3 seconds.
     pub fn connect_portal_with_token(
         config: EiTypeConfig,
         restore_token: Option<&str>,
@@ -1015,6 +1014,9 @@ impl EiType {
     }
 
     /// Connect via a Unix socket (for testing or direct EIS connections)
+    ///
+    /// Fails if the server pauses the keyboard while connecting and doesn't
+    /// resume it within 3 seconds.
     pub fn connect_socket(path: &Path, config: EiTypeConfig) -> Result<Self, EiTypeError> {
         let stream = connect_via_socket(path)?;
         Self::from_stream(stream, config)
@@ -1022,27 +1024,21 @@ impl EiType {
 
     /// Internal: create EiType from an already-connected stream
     fn from_stream(stream: UnixStream, config: EiTypeConfig) -> Result<Self, EiTypeError> {
-        // Clone fd for non-blocking polling later (to detect layout group)
-        let poll_stream = stream
-            .try_clone()
-            .map_err(|e| EiTypeError::Connection(format!("Failed to clone stream: {}", e)))?;
-
         let context = ei::Context::new(stream)
             .map_err(|e| EiTypeError::Connection(format!("Failed to create EI context: {}", e)))?;
 
         info!("Performing handshake...");
-        let (connection, mut event_iter) = context
-            .handshake_blocking("eitype", ContextType::Sender)
-            .map_err(|e| EiTypeError::Connection(format!("Handshake failed: {}", e)))?;
+        let mut events = SetupEvents::handshake(&context, "eitype")?;
+        let connection = events.connection().clone();
 
         info!("Connected! Waiting for devices...");
 
         // Process events until we get a keyboard device
         let mut result: Option<(reis::event::Device, ei::Keyboard)> = None;
+        // The active layout group, if the server reports it before resuming the keyboard
+        let mut reported_group: Option<(reis::event::Device, u32)> = None;
 
-        for event_result in &mut event_iter {
-            let event = event_result
-                .map_err(|e| EiTypeError::Connection(format!("Error processing event: {}", e)))?;
+        while let Some(event) = events.next_event()? {
             trace!("Received event: {:?}", event);
 
             match event {
@@ -1084,6 +1080,15 @@ impl EiType {
                     debug!("Device paused: {:?}", paused.device.name());
                 }
 
+                EiEvent::KeyboardModifiers(modifiers) => {
+                    debug!(
+                        "Layout group {} reported for {:?}",
+                        modifiers.group,
+                        modifiers.device.name()
+                    );
+                    reported_group = Some((modifiers.device, modifiers.group));
+                }
+
                 EiEvent::DeviceRemoved(removed) => {
                     debug!("Device removed: {:?}", removed.device.name());
                 }
@@ -1095,30 +1100,26 @@ impl EiType {
         }
 
         let (device, keyboard) = result.ok_or(EiTypeError::NoKeyboard)?;
+        // `events` has handed over everything it converted; messages after the
+        // keyboard's resume are handled by `dispatch_events` from here on.
+        drop(events);
+        let serial = connection.serial();
 
-        // Try to auto-detect active layout group from modifiers event
-        let detected_group = if config.layout_index.is_none() {
-            poll_for_layout_group(&poll_stream, &mut event_iter)
-        } else {
-            None
+        let reported_group = reported_group
+            .filter(|(reported, _)| *reported == device)
+            .map(|(_, group)| group);
+        let (layout_index, layout_source) = match (config.layout_index, reported_group) {
+            (Some(index), _) => (index, LayoutSource::Explicit),
+            (None, Some(group)) => {
+                info!("Auto-detected active layout group: {}", group);
+                (group, LayoutSource::Server)
+            }
+            (None, None) => (0, LayoutSource::Default),
         };
-
-        let layout_index = config
-            .layout_index
-            .or(detected_group)
-            .or_else(|| {
-                if config.layout_index.is_none() {
-                    info!("No layout group from EI protocol, trying compositor-specific detection");
-                    detect_active_layout_index()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-        info!("Using layout index: {}", layout_index);
 
         let mut eitype = Self {
             connection,
+            context,
             device,
             keyboard,
             keymap: Mutex::new(KeymapState::default()),
@@ -1127,15 +1128,42 @@ impl EiType {
             delay: Duration::from_millis(config.delay_ms),
             held_modifiers: Vec::new(),
             sequence: 1,
+            serial,
             layout_index,
+            layout_source,
+            device_state: DeviceState::Resumed,
             closed: false,
         };
+
+        // Setup stopped at the keyboard's resume, but the same read may have
+        // brought more (a ping, the layout group, a pause): handle it now, as the
+        // socket won't show it as readable again.
+        eitype.dispatch_events()?;
+
+        // Unless it already has, the server should report the active layout group
+        // in a modifiers event right after resuming the device; if it doesn't,
+        // ask the desktop.
+        if eitype.layout_source == LayoutSource::Default
+            && !eitype.wait_for_server_layout_group(LAYOUT_GROUP_WAIT)?
+        {
+            info!("No layout group from EI protocol, trying compositor-specific detection");
+            if let Some(index) = detect_active_layout_index() {
+                eitype.layout_index = index;
+                eitype.layout_source = LayoutSource::Desktop;
+            }
+        }
+        info!("Using layout index: {}", eitype.layout_index);
 
         // Setup keymap
         eitype.setup_keymap(&config)?;
 
-        // Start emulating
-        eitype.start_emulating()?;
+        // Start emulating, once the keyboard resumes if the server paused it again
+        if !eitype.wait_until_ready(Some(Instant::now() + CONNECT_RESUME_TIMEOUT))? {
+            return Err(EiTypeError::Connection(format!(
+                "The EI server paused the keyboard while connecting and didn't resume it within {}s",
+                CONNECT_RESUME_TIMEOUT.as_secs()
+            )));
+        }
 
         Ok(eitype)
     }
@@ -1258,22 +1286,28 @@ impl EiType {
     }
 
     fn start_emulating(&mut self) -> Result<(), EiTypeError> {
-        let serial = self.connection.serial();
-        self.device.device().start_emulating(serial, self.sequence);
+        self.device
+            .device()
+            .start_emulating(self.serial, self.sequence);
         self.sequence += 1;
-        self.flush_with_retry()
+        self.flush_with_retry()?;
+        if self.device_state == DeviceState::Resumed {
+            self.device_state = DeviceState::Emulating;
+        }
+        Ok(())
     }
 
     fn stop_emulating(&mut self) -> Result<(), EiTypeError> {
-        let serial = self.connection.serial();
-        self.device.device().stop_emulating(serial);
+        self.device.device().stop_emulating(self.serial);
+        if self.device_state == DeviceState::Emulating {
+            self.device_state = DeviceState::Resumed;
+        }
         self.flush_with_retry()
     }
 
     fn send_frame(&self) -> Result<(), EiTypeError> {
-        let serial = self.connection.serial();
         let timestamp = get_timestamp();
-        self.device.device().frame(serial, timestamp);
+        self.device.device().frame(self.serial, timestamp);
         self.flush_with_retry()
     }
 
@@ -1343,71 +1377,50 @@ impl EiType {
         Ok(())
     }
 
-    fn tap_key_internal(&self, keycode: u32) -> Result<(), EiTypeError> {
-        self.press_key_internal(keycode)?;
-        if !self.delay.is_zero() {
-            std::thread::sleep(self.delay);
-        }
-        self.release_key_internal(keycode)?;
-        if !self.delay.is_zero() {
-            std::thread::sleep(self.delay);
-        }
-        Ok(())
-    }
-
     fn type_char(&self, ch: char) -> Result<(), EiTypeError> {
         trace!("Typing character: {:?}", ch);
+        tap_with(&mut Direct(self), Tap::Char(ch))
+    }
 
-        // Resolve the character to keycodes while holding the keymap lock, then
-        // release it before emitting any events — the press/release path never
-        // needs the keymap, so the lock scope stays as small as possible.
-        let resolved = {
+    /// The keycode of a named key or modifier (e.g. "Return", "ctrl").
+    fn keycode_for(&self, name: &str) -> Result<u32, EiTypeError> {
+        self.key_to_keycode
+            .get(&name.to_lowercase())
+            .copied()
+            .ok_or_else(|| EiTypeError::UnknownKey(name.to_string()))
+    }
+
+    /// Work out which key, and which modifiers, type `ch` on the active layout.
+    fn resolve_char(&self, ch: char) -> Result<Keystroke, EiTypeError> {
+        // Resolve the character to keycodes while holding the keymap lock, and
+        // release it before any events are sent: sending never needs the
+        // keymap, so the lock scope stays as small as possible.
+        {
             let ks = self.keymap.lock().unwrap_or_else(|e| e.into_inner());
-            match &ks.keymap {
-                Some(keymap) => {
-                    let key_match = find_keycode_for_char(ch, keymap, self.layout_index)?;
-                    let mod_keycodes =
-                        modifier_keycodes_for_match(keymap, &key_match, &self.keymap_mod_keycodes);
-                    Some((key_match.evdev_keycode, mod_keycodes))
-                }
-                None => None,
-            }
-        };
-
-        if let Some((evdev_keycode, mod_keycodes)) = resolved {
-            for &mkc in &mod_keycodes {
-                self.press_key_internal(mkc)?;
-            }
-
-            self.tap_key_internal(evdev_keycode)?;
-
-            for &mkc in mod_keycodes.iter().rev() {
-                self.release_key_internal(mkc)?;
-            }
-        } else {
-            // Fallback when no keymap: use hardcoded QWERTY map
-            let ch_lower = ch.to_ascii_lowercase();
-            if let Some(&keycode) = self.key_to_keycode.get(&ch_lower.to_string()) {
-                let need_shift = ch.is_ascii_uppercase();
-
-                if need_shift {
-                    let shift_keycode = self.key_to_keycode.get("shift").copied().unwrap_or(42);
-                    self.press_key_internal(shift_keycode)?;
-                }
-
-                self.tap_key_internal(keycode)?;
-
-                if need_shift {
-                    let shift_keycode = self.key_to_keycode.get("shift").copied().unwrap_or(42);
-                    self.release_key_internal(shift_keycode)?;
-                }
-            } else {
-                warn!("Could not find keycode for character: {:?}", ch);
-                return Err(EiTypeError::CharNotFound(ch));
+            if let Some(keymap) = &ks.keymap {
+                let key_match = find_keycode_for_char(ch, keymap, self.layout_index)?;
+                let modifiers =
+                    modifier_keycodes_for_match(keymap, &key_match, &self.keymap_mod_keycodes);
+                return Ok(Keystroke {
+                    modifiers,
+                    keycode: key_match.evdev_keycode,
+                });
             }
         }
 
-        Ok(())
+        // Fallback when no keymap: use hardcoded QWERTY map
+        let ch_lower = ch.to_ascii_lowercase();
+        if let Some(&keycode) = self.key_to_keycode.get(&ch_lower.to_string()) {
+            let modifiers = if ch.is_ascii_uppercase() {
+                vec![self.key_to_keycode.get("shift").copied().unwrap_or(42)]
+            } else {
+                Vec::new()
+            };
+            Ok(Keystroke { modifiers, keycode })
+        } else {
+            warn!("Could not find keycode for character: {:?}", ch);
+            Err(EiTypeError::CharNotFound(ch))
+        }
     }
 
     /// Type a string of text
@@ -1421,24 +1434,14 @@ impl EiType {
 
     /// Press and release a special key (e.g., "Return", "Tab", "Escape")
     pub fn press_key(&self, key_name: &str) -> Result<(), EiTypeError> {
-        let keycode = self
-            .key_to_keycode
-            .get(&key_name.to_lowercase())
-            .copied()
-            .ok_or_else(|| EiTypeError::UnknownKey(key_name.to_string()))?;
-
+        let keycode = self.keycode_for(key_name)?;
         debug!("Pressing special key: {} (keycode {})", key_name, keycode);
-        self.tap_key_internal(keycode)
+        tap_with(&mut Direct(self), Tap::Key(keycode))
     }
 
     /// Hold a modifier key (will be released when release_modifiers is called)
     pub fn hold_modifier(&mut self, mod_name: &str) -> Result<(), EiTypeError> {
-        let keycode = self
-            .key_to_keycode
-            .get(&mod_name.to_lowercase())
-            .copied()
-            .ok_or_else(|| EiTypeError::UnknownKey(mod_name.to_string()))?;
-
+        let keycode = self.keycode_for(mod_name)?;
         debug!("Holding modifier: {} (keycode {})", mod_name, keycode);
         self.press_key_internal(keycode)?;
         self.held_modifiers.push(keycode);
@@ -1447,18 +1450,23 @@ impl EiType {
 
     /// Press and release a modifier key (like a regular key press)
     pub fn press_modifier(&self, mod_name: &str) -> Result<(), EiTypeError> {
-        let keycode = self
-            .key_to_keycode
-            .get(&mod_name.to_lowercase())
-            .copied()
-            .ok_or_else(|| EiTypeError::UnknownKey(mod_name.to_string()))?;
-
+        let keycode = self.keycode_for(mod_name)?;
         debug!("Pressing modifier: {} (keycode {})", mod_name, keycode);
-        self.tap_key_internal(keycode)
+        tap_with(&mut Direct(self), Tap::Key(keycode))
     }
 
     /// Release all held modifiers
+    ///
+    /// If the server has paused or removed the keyboard since (which only
+    /// [`type_stream`](Self::type_stream) and
+    /// [`execute_action_serviced`](Self::execute_action_serviced) notice), the
+    /// server has already released them, so nothing is sent.
     pub fn release_modifiers(&mut self) -> Result<(), EiTypeError> {
+        if self.device_state != DeviceState::Emulating {
+            debug!("Keyboard not emulating; held modifiers were released by the server");
+            self.held_modifiers.clear();
+            return Ok(());
+        }
         for keycode in self.held_modifiers.drain(..).rev().collect::<Vec<_>>() {
             debug!("Releasing held modifier keycode {}", keycode);
             self.release_key_internal(keycode)?;
@@ -1466,25 +1474,25 @@ impl EiType {
         Ok(())
     }
 
+    /// Execute a single action.
+    ///
+    /// Modifiers held with [`Action::ModifierHold`] stay down until
+    /// [`release_modifiers`](Self::release_modifiers) is called.
+    pub fn execute_action(&mut self, action: &Action) -> Result<(), EiTypeError> {
+        match action {
+            Action::Type(text) => self.type_text(text),
+            Action::Key(key_name) => self.press_key(key_name),
+            Action::ModifierHold(mod_name) => self.hold_modifier(mod_name),
+            Action::ModifierPress(mod_name) => self.press_modifier(mod_name),
+        }
+    }
+
     /// Execute a sequence of actions
     pub fn execute_actions(&mut self, actions: &[Action]) -> Result<(), EiTypeError> {
         info!("Executing {} actions", actions.len());
 
         for action in actions {
-            match action {
-                Action::Type(text) => {
-                    self.type_text(text)?;
-                }
-                Action::Key(key_name) => {
-                    self.press_key(key_name)?;
-                }
-                Action::ModifierHold(mod_name) => {
-                    self.hold_modifier(mod_name)?;
-                }
-                Action::ModifierPress(mod_name) => {
-                    self.press_modifier(mod_name)?;
-                }
-            }
+            self.execute_action(action)?;
         }
 
         // Release any held modifiers
@@ -1509,11 +1517,14 @@ impl EiType {
 
         debug!("Closing EiType connection");
 
-        // Release any held modifiers
+        // Release any held modifiers (only forgotten if the server has already
+        // released them by pausing or removing the keyboard)
         let _ = self.release_modifiers();
 
-        // Stop emulating
-        let _ = self.stop_emulating();
+        // Stop emulating; a pause or removal has already ended it otherwise
+        if self.device_state == DeviceState::Emulating {
+            let _ = self.stop_emulating();
+        }
 
         // Send disconnect request to the EI server
         // This tells the server we're intentionally disconnecting
