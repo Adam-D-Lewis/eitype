@@ -96,17 +96,30 @@ pub enum EiTypeError {
 // Configuration Types
 // ============================================================================
 
-/// Configuration for keyboard layout and typing behavior
+/// Configuration for keyboard layout and typing behavior.
+///
+/// The EI server (the compositor) interprets every key that eitype sends with its
+/// own keymap, and the EI protocol gives clients no way to replace that keymap.
+/// So whenever the server provides a keymap, eitype uses it to turn characters
+/// into keys, and `layout`, `variant`, `model` and `options` are ignored (with a
+/// logged warning). Those four settings are only a fallback for servers that
+/// provide no keymap; if none of them is set either, the system default XKB
+/// keymap is used. `layout_index` picks among the layouts of whichever keymap is
+/// in use, including the server's.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "python", pyclass)]
 pub struct EiTypeConfig {
-    /// XKB keyboard layout (e.g., "us", "de", "fr")
+    /// XKB keyboard layout (e.g., "us", "de", "fr").
+    /// Only used when the EI server provides no keymap.
     pub layout: Option<String>,
-    /// XKB keyboard variant (e.g., "dvorak", "colemak")
+    /// XKB keyboard variant (e.g., "dvorak", "colemak").
+    /// Only used when the EI server provides no keymap, and only together with `layout`.
     pub variant: Option<String>,
-    /// XKB keyboard model (e.g., "pc104", "pc105")
+    /// XKB keyboard model (e.g., "pc104", "pc105").
+    /// Only used when the EI server provides no keymap.
     pub model: Option<String>,
-    /// XKB keyboard options (e.g., "ctrl:nocaps")
+    /// XKB keyboard options (e.g., "ctrl:nocaps").
+    /// Only used when the EI server provides no keymap.
     pub options: Option<String>,
     /// Layout index to use when multiple layouts are available.
     /// `None` = auto-detect from EI protocol, `Some(n)` = explicit override.
@@ -140,7 +153,10 @@ impl EiTypeConfig {
 }
 
 impl EiTypeConfig {
-    /// Create config from environment variables
+    /// Create config from the `XKB_DEFAULT_*` environment variables.
+    ///
+    /// Like the fields they fill in, these only take effect when the EI server
+    /// provides no keymap.
     pub fn from_env() -> Self {
         Self {
             layout: std::env::var("XKB_DEFAULT_LAYOUT").ok(),
@@ -152,12 +168,29 @@ impl EiTypeConfig {
         }
     }
 
+    /// The XKB keymap settings by name, whether set or not.
+    fn xkb_settings(&self) -> [(&'static str, Option<&str>); 4] {
+        [
+            ("layout", self.layout.as_deref()),
+            ("variant", self.variant.as_deref()),
+            ("model", self.model.as_deref()),
+            ("options", self.options.as_deref()),
+        ]
+    }
+
     /// Check if any XKB configuration is specified
     fn is_specified(&self) -> bool {
-        self.layout.is_some()
-            || self.variant.is_some()
-            || self.model.is_some()
-            || self.options.is_some()
+        self.xkb_settings().iter().any(|(_, value)| value.is_some())
+    }
+
+    /// The XKB keymap settings that are set, for log messages,
+    /// e.g. `layout="de", variant="nodeadkeys"`.
+    fn describe_xkb_settings(&self) -> String {
+        self.xkb_settings()
+            .iter()
+            .filter_map(|(name, value)| value.map(|value| format!("{name}={value:?}")))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -932,6 +965,143 @@ fn connect_via_socket(path: &Path) -> Result<UnixStream, EiTypeError> {
 }
 
 // ============================================================================
+// Keymap Selection
+// ============================================================================
+
+/// Where the keymap that turns characters into keycodes comes from.
+///
+/// `S` is the server's keymap (`&reis::event::Keymap` in practice). It is generic
+/// so the precedence can be unit-tested without an EI connection.
+#[derive(Debug, PartialEq, Eq)]
+enum KeymapSource<S> {
+    /// The keymap the EI server provided for the keyboard device.
+    Server(S),
+    /// A keymap compiled from the XKB settings in [`EiTypeConfig`].
+    Config,
+    /// The system default XKB keymap.
+    SystemDefault,
+}
+
+/// Decide which keymap to use, plus the warning to log when that means ignoring
+/// XKB settings from the config.
+///
+/// EI is server-keymap-authoritative: the server interprets every keycode with its
+/// own keymap, and a sender client has no way to upload a different one. A keymap
+/// built from the config can therefore only match the server's, or make eitype
+/// send keys that type the wrong characters. So the server keymap always wins, and
+/// the config is only a fallback for servers that provide no keymap.
+fn choose_keymap_source<S>(
+    server_keymap: Option<S>,
+    config: &EiTypeConfig,
+) -> (KeymapSource<S>, Option<String>) {
+    match server_keymap {
+        Some(keymap) => {
+            let warning = config.is_specified().then(|| {
+                format!(
+                    "Ignoring XKB settings {}: the EI server provided a keymap, and the \
+                     compositor interprets every key with it, so these settings only apply \
+                     when the server provides none. To choose among the server keymap's \
+                     layouts, use --layout-index (EiTypeConfig.layout_index).",
+                    config.describe_xkb_settings()
+                )
+            });
+            (KeymapSource::Server(keymap), warning)
+        }
+        None if config.is_specified() => (KeymapSource::Config, None),
+        None => (KeymapSource::SystemDefault, None),
+    }
+}
+
+/// Compile the keymap the EI server provided for the keyboard device.
+fn compile_server_keymap(
+    xkb_context: &xkb::Context,
+    keymap_info: &reis::event::Keymap,
+) -> Result<xkb::Keymap, EiTypeError> {
+    use std::os::fd::AsFd;
+    let keymap = compile_keymap_from_fd(xkb_context, keymap_info.fd.as_fd(), keymap_info.size)?;
+
+    let num_layouts = keymap.num_layouts();
+    if num_layouts > 0 {
+        let layout_name = keymap.layout_get_name(0);
+        info!(
+            "Keymap loaded from EI server: layout=\"{}\" ({} layout(s) available)",
+            layout_name, num_layouts
+        );
+        for i in 0..num_layouts {
+            debug!("  Layout {}: \"{}\"", i, keymap.layout_get_name(i));
+        }
+    } else {
+        info!("Keymap loaded from EI server (no layout name available)");
+    }
+
+    Ok(keymap)
+}
+
+/// Compile an XKB (text v1) keymap of `size` bytes shared through `fd`, which is
+/// how the EI server sends its keymap. `fd` is duplicated, so the caller keeps it.
+fn compile_keymap_from_fd(
+    xkb_context: &xkb::Context,
+    fd: std::os::fd::BorrowedFd<'_>,
+    size: u32,
+) -> Result<xkb::Keymap, EiTypeError> {
+    use std::os::fd::FromRawFd;
+    use std::os::fd::IntoRawFd;
+    let fd_dup = rustix::io::dup(fd)
+        .map_err(|e| EiTypeError::Keymap(format!("Failed to duplicate keymap fd: {}", e)))?;
+    let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd_dup.into_raw_fd()) };
+
+    unsafe {
+        xkb::Keymap::new_from_fd(
+            xkb_context,
+            owned_fd,
+            size as usize,
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+    }
+    .map_err(|e| EiTypeError::Keymap(format!("Failed to read keymap from fd: {}", e)))?
+    .ok_or_else(|| EiTypeError::Keymap("Failed to compile keymap".to_string()))
+}
+
+/// Compile a keymap from the XKB settings in `config`.
+fn compile_config_keymap(
+    xkb_context: &xkb::Context,
+    config: &EiTypeConfig,
+) -> Result<xkb::Keymap, EiTypeError> {
+    info!(
+        "EI server provided no keymap; loading keymap from configuration: {}",
+        config.describe_xkb_settings()
+    );
+
+    xkb::Keymap::new_from_names(
+        xkb_context,
+        "",
+        config.model.as_deref().unwrap_or(""),
+        config.layout.as_deref().unwrap_or(""),
+        config.variant.as_deref().unwrap_or(""),
+        config.options.clone(),
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .ok_or_else(|| EiTypeError::Keymap("Failed to load keymap from configuration".to_string()))
+}
+
+/// Compile the system default XKB keymap.
+fn compile_default_keymap(xkb_context: &xkb::Context) -> Result<xkb::Keymap, EiTypeError> {
+    info!("EI server provided no keymap; loading system default keymap");
+
+    xkb::Keymap::new_from_names(
+        xkb_context,
+        "",
+        "",
+        "",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .ok_or_else(|| EiTypeError::Keymap("Failed to load system default keymap".to_string()))
+}
+
+// ============================================================================
 // Main EiType Struct
 // ============================================================================
 
@@ -1153,106 +1323,24 @@ impl EiType {
         ks.xkb_state = Some(state);
     }
 
+    /// Load the keymap used to turn characters into keycodes: the EI server's
+    /// keymap if it provided one, else one built from `config`, else the system
+    /// default (see `choose_keymap_source`).
     fn setup_keymap(&mut self, config: &EiTypeConfig) -> Result<(), EiTypeError> {
         let xkb_context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
 
-        if config.is_specified() {
-            let rules = "";
-            let model = config.model.as_deref().unwrap_or("");
-            let layout = config.layout.as_deref().unwrap_or("");
-            let variant = config.variant.as_deref().unwrap_or("");
-            let options = config.options.clone();
-
-            info!(
-                "Loading keymap from configuration: layout={}, variant={}, model={}",
-                if layout.is_empty() {
-                    "(default)"
-                } else {
-                    layout
-                },
-                if variant.is_empty() {
-                    "(none)"
-                } else {
-                    variant
-                },
-                if model.is_empty() { "(default)" } else { model }
-            );
-
-            let keymap = xkb::Keymap::new_from_names(
-                &xkb_context,
-                rules,
-                model,
-                layout,
-                variant,
-                options,
-                xkb::KEYMAP_COMPILE_NO_FLAGS,
-            )
-            .ok_or_else(|| {
-                EiTypeError::Keymap("Failed to load keymap from configuration".to_string())
-            })?;
-
-            let state = xkb::State::new(&keymap);
-            self.install_keymap(keymap, state);
-            return Ok(());
+        let (source, warning) = choose_keymap_source(self.device.keymap(), config);
+        if let Some(warning) = warning {
+            warn!("{}", warning);
         }
 
-        // Try to use the keymap provided by the EI server
-        if let Some(keymap_info) = self.device.keymap() {
-            use std::os::fd::FromRawFd;
-            use std::os::fd::IntoRawFd;
-            let fd_dup = rustix::io::dup(&keymap_info.fd).map_err(|e| {
-                EiTypeError::Keymap(format!("Failed to duplicate keymap fd: {}", e))
-            })?;
-            let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd_dup.into_raw_fd()) };
-
-            let keymap = unsafe {
-                xkb::Keymap::new_from_fd(
-                    &xkb_context,
-                    owned_fd,
-                    keymap_info.size as usize,
-                    xkb::KEYMAP_FORMAT_TEXT_V1,
-                    xkb::KEYMAP_COMPILE_NO_FLAGS,
-                )
-            }
-            .map_err(|e| EiTypeError::Keymap(format!("Failed to read keymap from fd: {}", e)))?
-            .ok_or_else(|| EiTypeError::Keymap("Failed to compile keymap".to_string()))?;
-
-            let state = xkb::State::new(&keymap);
-
-            let num_layouts = keymap.num_layouts();
-            if num_layouts > 0 {
-                let layout_name = keymap.layout_get_name(0);
-                info!(
-                    "Keymap loaded from EI server: layout=\"{}\" ({} layout(s) available)",
-                    layout_name, num_layouts
-                );
-                for i in 0..num_layouts {
-                    debug!("  Layout {}: \"{}\"", i, keymap.layout_get_name(i));
-                }
-            } else {
-                info!("Keymap loaded from EI server (no layout name available)");
-            }
-
-            self.install_keymap(keymap, state);
-            return Ok(());
-        }
-
-        // Fallback: use system default keymap
-        info!("Loading system default keymap");
-
-        let keymap = xkb::Keymap::new_from_names(
-            &xkb_context,
-            "",
-            "",
-            "",
-            "",
-            None,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .ok_or_else(|| EiTypeError::Keymap("Failed to load system default keymap".to_string()))?;
+        let keymap = match source {
+            KeymapSource::Server(keymap_info) => compile_server_keymap(&xkb_context, keymap_info)?,
+            KeymapSource::Config => compile_config_keymap(&xkb_context, config)?,
+            KeymapSource::SystemDefault => compile_default_keymap(&xkb_context)?,
+        };
 
         let state = xkb::State::new(&keymap);
-
         self.install_keymap(keymap, state);
         Ok(())
     }
@@ -1735,6 +1823,202 @@ mod tests {
 
         config.layout = Some("us".to_string());
         assert!(config.is_specified());
+    }
+
+    #[test]
+    fn test_config_is_specified_by_each_xkb_setting() {
+        let configs = [
+            EiTypeConfig {
+                layout: Some("de".to_string()),
+                ..Default::default()
+            },
+            EiTypeConfig {
+                variant: Some("nodeadkeys".to_string()),
+                ..Default::default()
+            },
+            EiTypeConfig {
+                model: Some("pc105".to_string()),
+                ..Default::default()
+            },
+            EiTypeConfig {
+                options: Some("ctrl:nocaps".to_string()),
+                ..Default::default()
+            },
+        ];
+        for config in configs {
+            assert!(config.is_specified(), "{:?}", config);
+        }
+
+        // layout_index and delay_ms are not XKB keymap settings.
+        let config = EiTypeConfig {
+            layout_index: Some(1),
+            delay_ms: 10,
+            ..Default::default()
+        };
+        assert!(!config.is_specified());
+    }
+
+    /// Stand-in for the EI server's keymap in `choose_keymap_source` tests.
+    const SERVER_KEYMAP: &str = "server keymap";
+
+    fn german_config() -> EiTypeConfig {
+        EiTypeConfig {
+            layout: Some("de".to_string()),
+            variant: Some("nodeadkeys".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_keymap_source_server_keymap_overrides_config() {
+        // Regression for issue #17: the server interprets keycodes with its own
+        // keymap, so a keymap built from the config must not replace it...
+        let (source, warning) = choose_keymap_source(Some(SERVER_KEYMAP), &german_config());
+        assert_eq!(source, KeymapSource::Server(SERVER_KEYMAP));
+
+        // ...and the ignored settings are named in a warning.
+        let warning = warning.expect("ignored XKB settings should produce a warning");
+        assert!(
+            warning.contains(r#"layout="de", variant="nodeadkeys""#),
+            "{}",
+            warning
+        );
+        assert!(warning.contains("--layout-index"), "{}", warning);
+    }
+
+    #[test]
+    fn test_keymap_source_config_without_server_keymap() {
+        assert_eq!(
+            choose_keymap_source(None::<&str>, &german_config()),
+            (KeymapSource::Config, None)
+        );
+    }
+
+    #[test]
+    fn test_keymap_source_system_default_without_server_keymap_or_config() {
+        assert_eq!(
+            choose_keymap_source(None::<&str>, &EiTypeConfig::default()),
+            (KeymapSource::SystemDefault, None)
+        );
+    }
+
+    #[test]
+    fn test_keymap_source_server_keymap_without_config() {
+        assert_eq!(
+            choose_keymap_source(Some(SERVER_KEYMAP), &EiTypeConfig::default()),
+            (KeymapSource::Server(SERVER_KEYMAP), None)
+        );
+    }
+
+    #[test]
+    fn test_keymap_source_ignores_layout_index() {
+        // layout_index applies to whichever keymap is chosen, including the
+        // server's, so it neither selects the config keymap nor triggers the warning.
+        let config = EiTypeConfig {
+            layout_index: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            choose_keymap_source(Some(SERVER_KEYMAP), &config),
+            (KeymapSource::Server(SERVER_KEYMAP), None)
+        );
+        assert_eq!(
+            choose_keymap_source(None::<&str>, &config),
+            (KeymapSource::SystemDefault, None)
+        );
+    }
+
+    #[test]
+    fn test_keymap_source_warning_names_every_ignored_setting() {
+        let config = EiTypeConfig {
+            layout: Some("us".to_string()),
+            variant: Some("intl".to_string()),
+            model: Some("pc105".to_string()),
+            options: Some("ctrl:nocaps".to_string()),
+            ..Default::default()
+        };
+        let (_, warning) = choose_keymap_source(Some(SERVER_KEYMAP), &config);
+        let warning = warning.expect("ignored XKB settings should produce a warning");
+        for setting in [
+            r#"layout="us""#,
+            r#"variant="intl""#,
+            r#"model="pc105""#,
+            r#"options="ctrl:nocaps""#,
+        ] {
+            assert!(
+                warning.contains(setting),
+                "missing {}: {}",
+                setting,
+                warning
+            );
+        }
+    }
+
+    #[test]
+    fn test_compile_config_keymap_uses_layout_and_variant() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = compile_config_keymap(&context, &german_config())
+            .expect("system xkb data required for this test (install xkeyboard-config)");
+        assert_eq!(keymap.layout_get_name(0), "German (no dead keys)");
+    }
+
+    /// Put `contents` in an in-memory file, the way a compositor shares its keymap
+    /// over EI, and return the file with its size.
+    fn shared_keymap(contents: &[u8]) -> (std::fs::File, u32) {
+        use std::io::Write;
+        let fd = rustix::fs::memfd_create("eitype-test-keymap", rustix::fs::MemfdFlags::CLOEXEC)
+            .expect("memfd_create failed");
+        let mut file = std::fs::File::from(fd);
+        file.write_all(contents).expect("failed to write keymap");
+        let size = u32::try_from(contents.len()).expect("keymap too large");
+        (file, size)
+    }
+
+    #[test]
+    fn test_compile_keymap_from_fd_types_with_the_shared_keymap() {
+        use std::os::fd::AsFd;
+        // Share a serialized German keymap through an fd, NUL-terminated as
+        // compositors send it, then resolve characters the way `type_char` does.
+        let german = system_keymap("de", "");
+        let text = german.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1) + "\0";
+        let (file, size) = shared_keymap(text.as_bytes());
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = compile_keymap_from_fd(&context, file.as_fd(), size)
+            .expect("a serialized keymap should compile");
+        assert_eq!(keymap.layout_get_name(0), "German");
+        let mod_keycodes = build_keymap_modifier_map(&keymap);
+
+        // QWERTZ: 'z' is on the key US layouts label Y (evdev 21), with no modifiers.
+        let z = find_keycode_for_char('z', &keymap, 0).expect("z should be found");
+        assert_eq!((z.evdev_keycode, z.level), (21, 0));
+        assert!(modifier_keycodes_for_match(&keymap, &z, &mod_keycodes).is_empty());
+
+        // '@' is AltGr+Q: the Q key (evdev 16) at level 2, holding AltGr (evdev 100).
+        let at = find_keycode_for_char('@', &keymap, 0).expect("@ should be found");
+        assert_eq!((at.evdev_keycode, at.level), (16, 2));
+        assert_eq!(
+            modifier_keycodes_for_match(&keymap, &at, &mod_keycodes),
+            vec![100]
+        );
+    }
+
+    #[test]
+    fn test_compile_keymap_from_fd_rejects_malformed_keymap() {
+        use std::os::fd::AsFd;
+        let mut context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        // The parse errors are expected; keep libxkbcommon from printing them.
+        context.set_log_level(xkb::LogLevel::Critical);
+
+        let malformed: [&[u8]; 3] = [b"xkb_keymap { not a keymap\0", b"\0", b""];
+        for contents in malformed {
+            let (file, size) = shared_keymap(contents);
+            let result = compile_keymap_from_fd(&context, file.as_fd(), size);
+            assert!(
+                matches!(result, Err(EiTypeError::Keymap(_))),
+                "{:?} should fail to compile",
+                String::from_utf8_lossy(contents)
+            );
+        }
     }
 
     #[test]
