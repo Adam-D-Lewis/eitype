@@ -100,19 +100,23 @@ struct Args {
     #[arg(short = 's', long, value_name = "PATH")]
     socket: Option<String>,
 
-    /// XKB keyboard layout (e.g., "us", "de", "fr"). Overrides XKB_DEFAULT_LAYOUT env var.
+    /// XKB keyboard layout (e.g., "us", "de", "fr"); only used if the EI server
+    /// provides no keymap. Overrides XKB_DEFAULT_LAYOUT and XKB_DEFAULT_VARIANT env vars.
     #[arg(short = 'l', long, value_name = "LAYOUT")]
     layout: Option<String>,
 
-    /// XKB keyboard variant (e.g., "dvorak", "colemak"). Overrides XKB_DEFAULT_VARIANT env var.
+    /// XKB keyboard variant (e.g., "dvorak", "colemak"); only takes effect with
+    /// --layout, and only if the EI server provides no keymap.
     #[arg(long, value_name = "VARIANT")]
     variant: Option<String>,
 
-    /// XKB keyboard model (e.g., "pc104", "pc105"). Overrides XKB_DEFAULT_MODEL env var.
+    /// XKB keyboard model (e.g., "pc104", "pc105"); only used if the EI server
+    /// provides no keymap. Overrides XKB_DEFAULT_MODEL env var.
     #[arg(long, value_name = "MODEL")]
     model: Option<String>,
 
-    /// XKB keyboard options (e.g., "ctrl:nocaps"). Overrides XKB_DEFAULT_OPTIONS env var.
+    /// XKB keyboard options (e.g., "ctrl:nocaps"); only used if the EI server
+    /// provides no keymap. Overrides XKB_DEFAULT_OPTIONS env var.
     #[arg(long, value_name = "OPTIONS")]
     options: Option<String>,
 
@@ -155,25 +159,19 @@ impl Step {
 }
 
 impl Args {
-    /// Convert CLI args to EiTypeConfig
+    /// Convert CLI args to EiTypeConfig.
+    ///
+    /// Only XKB flags that were actually passed go into the config. The
+    /// `XKB_DEFAULT_*` environment variables are left to libxkbcommon, which
+    /// fills in unset names from them when eitype has to build a keymap itself
+    /// (the EI server provided none). That way they never count as settings
+    /// that were ignored in favor of the server's keymap.
     fn to_config(&self) -> EiTypeConfig {
         EiTypeConfig {
-            layout: self
-                .layout
-                .clone()
-                .or_else(|| std::env::var("XKB_DEFAULT_LAYOUT").ok()),
-            variant: self
-                .variant
-                .clone()
-                .or_else(|| std::env::var("XKB_DEFAULT_VARIANT").ok()),
-            model: self
-                .model
-                .clone()
-                .or_else(|| std::env::var("XKB_DEFAULT_MODEL").ok()),
-            options: self
-                .options
-                .clone()
-                .or_else(|| std::env::var("XKB_DEFAULT_OPTIONS").ok()),
+            layout: self.layout.clone(),
+            variant: self.variant.clone(),
+            model: self.model.clone(),
+            options: self.options.clone(),
             layout_index: self.layout_index,
             delay_ms: self.delay,
         }
