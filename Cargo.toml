@@ -2,6 +2,7 @@
 name = "eitype"
 version = "0.2.2"
 edition = "2021"
+rust-version = "1.89"
 description = "A wtype-like CLI tool and library for typing text using Emulated Input (EI) protocol on Wayland"
 license = "Apache-2.0"
 authors = ["eitype contributors"]
@@ -21,9 +22,6 @@ path = "src/main.rs"
 [dependencies]
 # EI protocol implementation
 reis = "0.7"
-
-# Event loop
-calloop = "0.14"
 
 # XKB for keycode mapping
 xkbcommon = "0.9"
