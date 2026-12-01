@@ -298,6 +298,10 @@ pixi run -e dev lint
 - Python 3.10+ (only for Python bindings)
 - libxkbcommon (handled automatically by pixi, or install manually)
 
+## Known Issues
+
+- **GTK apps can reorder non-ASCII characters.** In GTK applications that use the IBus input method, characters such as `ü` or `ß` can end up at the front of the typed text, and eitype still reports success. The reordering happens in the receiving application and affects other typing tools too. It was reported on Ubuntu 24.04 (GNOME 46); IBus's maintainers couldn't reproduce it on GNOME 51 ([ibus/ibus#2934](https://github.com/ibus/ibus/issues/2934)). Starting the receiving application with `GTK_IM_MODULE=simple` avoids it. Details are in [#21](https://github.com/Adam-D-Lewis/eitype/issues/21).
+
 ## License
 
 Apache 2.0
