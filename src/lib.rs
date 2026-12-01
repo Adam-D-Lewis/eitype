@@ -121,7 +121,7 @@ pub enum EiTypeError {
 /// keymap is used. `layout_index` picks among the layouts of whichever keymap is
 /// in use, including the server's.
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(feature = "python", pyclass)]
+#[cfg_attr(feature = "python", pyclass(from_py_object))]
 pub struct EiTypeConfig {
     /// XKB keyboard layout (e.g., "us", "de", "fr").
     /// Only used when the EI server provides no keymap.
