@@ -70,6 +70,8 @@ struct ServerLog {
     /// For each ping the test asked for, how many key events had been accepted
     /// before the client answered it.
     pongs_at: Vec<usize>,
+    /// How many ready requests the server accepted.
+    readies: usize,
     /// How the client broke the protocol or the emulation lifecycle.
     violations: Vec<String>,
     /// How many commands from the test the server has carried out and sent.
@@ -93,6 +95,8 @@ enum Command {
     Pause,
     Resume,
     RemoveKeyboard,
+    /// Add a second keyboard device, which the client doesn't use.
+    AddDevice,
     Disconnect,
 }
 
@@ -117,6 +121,11 @@ struct ServerOptions {
     /// Whether it pauses the keyboard again in the same write that first
     /// resumes it.
     pause_after_resume: bool,
+    /// The highest `ei_device` version it offers. Like libeis 1.6 with
+    /// `EIS_FLAG_DEVICE_READY`, it resumes a version 3 device only after the
+    /// client sends ready for it. Version 2, as offered by older libei, has
+    /// no ready request.
+    device_version: u32,
 }
 
 impl Default for ServerOptions {
@@ -126,6 +135,7 @@ impl Default for ServerOptions {
             report: ReportGroup::AfterResume,
             ping_with_resume: false,
             pause_after_resume: false,
+            device_version: 3,
         }
     }
 }
@@ -183,7 +193,12 @@ impl FakeEis {
     }
 
     fn connect(&self, config: EiTypeConfig) -> EiType {
-        EiType::connect_socket(&self.socket, config).expect("connect to the fake EIS server")
+        // On another thread, so that a client stuck waiting for its keyboard
+        // fails the test instead of hanging it.
+        self.connect_in_background(config)
+            .recv_timeout(TIMEOUT)
+            .expect("connecting didn't finish in time")
+            .expect("connect to the fake EIS server")
     }
 
     /// Connect on another thread, for tests where connecting waits for the
@@ -365,7 +380,7 @@ fn serve(
         while let Some(session) = session.as_mut().filter(|s| s.keyboard.is_some()) {
             match commands.try_recv() {
                 Ok(command) => {
-                    let carry_on = session.run(command);
+                    let carry_on = session.run(command, &keyboard);
                     lock(&log).commands_done += 1;
                     if !carry_on {
                         return;
@@ -388,10 +403,14 @@ fn serve(
             };
             match session.as_mut() {
                 None => {
-                    if let Some(response) = handshaker
+                    if let Some(mut response) = handshaker
                         .handle_request(request)
                         .expect("valid handshake from the client")
                     {
+                        // reis creates devices at the negotiated version.
+                        if let Some(version) = response.negotiated_interfaces.get_mut("ei_device") {
+                            *version = (*version).min(keyboard.options.device_version);
+                        }
                         session = Some(Session::new(&context, response, Arc::clone(&log)));
                     }
                 }
@@ -483,6 +502,11 @@ struct Session {
     connection: request::Connection,
     seat: request::Seat,
     keyboard: Option<(request::Device, eis::Keyboard)>,
+    /// The keyboard, if it is a version 3 device, until the client sends
+    /// ready for it: the server may not resume it before.
+    unready_keyboard: Option<(request::Device, eis::Keyboard)>,
+    /// Version 3 devices the client hasn't sent ready for yet.
+    awaiting_ready: Vec<request::Device>,
     lifecycle: Lifecycle,
     log: Arc<Mutex<ServerLog>>,
 }
@@ -502,6 +526,8 @@ impl Session {
             connection,
             seat,
             keyboard: None,
+            unready_keyboard: None,
+            awaiting_ready: Vec::new(),
             lifecycle: Lifecycle::default(),
             log,
         }
@@ -532,8 +558,27 @@ impl Session {
                     self.lifecycle.pending_keys.push((key.key, pressed));
                 }
                 EisRequest::Frame(frame) => self.frame(frame.last_serial),
+                EisRequest::Ready(ready) => self.ready(ready.device, setup.options),
                 _ => {}
             }
+        }
+    }
+
+    fn ready(&mut self, device: request::Device, options: ServerOptions) {
+        let Some(index) = self.awaiting_ready.iter().position(|d| *d == device) else {
+            self.violation(format!(
+                "the client sent ready for a version {} device that wasn't waiting for one",
+                device.device().version()
+            ));
+            return;
+        };
+        self.awaiting_ready.remove(index);
+        lock(&self.log).readies += 1;
+        if let Some((keyboard_device, keyboard)) = self
+            .unready_keyboard
+            .take_if(|(unready, _)| *unready == device)
+        {
+            self.start_keyboard(keyboard_device, keyboard, options);
         }
     }
 
@@ -630,9 +675,22 @@ impl Session {
     }
 
     fn add_keyboard(&mut self, setup: &KeyboardSetup) {
+        let device = self.add_device("fake keyboard", setup);
+        let keyboard = device.interface::<eis::Keyboard>().unwrap();
+        if self.awaiting_ready.contains(&device) {
+            // Resumed once the client sends ready for it.
+            self.unready_keyboard = Some((device, keyboard));
+        } else {
+            self.start_keyboard(device, keyboard, setup.options);
+        }
+    }
+
+    /// Add a keyboard device with the test keymap. The client owes a ready
+    /// for it if it is a version 3 device.
+    fn add_device(&mut self, name: &str, setup: &KeyboardSetup) -> request::Device {
         let keymap = &setup.keymap;
         let device = self.seat.add_device(
-            Some("fake keyboard"),
+            Some(name),
             DeviceType::Virtual,
             DeviceCapability::Keyboard.into(),
             |device| {
@@ -640,8 +698,19 @@ impl Session {
                 keyboard.keymap(KeymapType::Xkb, keymap.size, keymap.file.as_fd());
             },
         );
-        let keyboard = device.interface::<eis::Keyboard>().unwrap();
-        let options = setup.options;
+        if device.device().version() >= 3 {
+            self.awaiting_ready.push(device.clone());
+        }
+        device
+    }
+
+    /// Resume the keyboard for the first time, as the options say.
+    fn start_keyboard(
+        &mut self,
+        device: request::Device,
+        keyboard: eis::Keyboard,
+        options: ServerOptions,
+    ) {
         let report_group = || {
             self.connection.with_next_serial(|serial| {
                 keyboard.modifiers(serial, 0, 0, 0, options.layout_group)
@@ -669,8 +738,8 @@ impl Session {
     }
 
     /// Carry out a command from the test. Returns false once disconnected.
-    fn run(&mut self, command: Command) -> bool {
-        let (device, keyboard) = self.keyboard.as_ref().expect("no keyboard yet");
+    fn run(&mut self, command: Command, setup: &KeyboardSetup) -> bool {
+        let (device, keyboard) = self.keyboard.clone().expect("no keyboard yet");
         match command {
             Command::LayoutGroup(group) => self
                 .connection
@@ -678,9 +747,12 @@ impl Session {
             Command::Ping => {
                 self.connection.connection().ping(1);
             }
-            Command::Pause => self.lifecycle.pause(&self.connection, device),
-            Command::Resume => self.lifecycle.resume(&self.connection, device),
+            Command::Pause => self.lifecycle.pause(&self.connection, &device),
+            Command::Resume => self.lifecycle.resume(&self.connection, &device),
             Command::RemoveKeyboard => device.remove(),
+            Command::AddDevice => {
+                self.add_device("second keyboard", setup);
+            }
             Command::Disconnect => {
                 self.connection.disconnected(
                     eis::connection::DisconnectReason::Disconnected,
@@ -1170,4 +1242,39 @@ fn invalid_utf8_types_what_came_before_it_then_fails() {
     }
     assert_eq!(server.keys_after(4), taps(&[KEY_O, KEY_K]));
     drop(input);
+}
+
+#[test]
+fn connecting_sends_ready_before_the_keyboard_is_resumed() {
+    // The fake server offers a version 3 device by default and resumes it
+    // only after the client sends ready, as libeis 1.6 servers can require.
+    let server = FakeEis::start(0);
+    let typer = server.connect(EiTypeConfig::default());
+    assert_eq!(server.seen().readies, 1);
+    typer.type_text("a").unwrap();
+    assert_eq!(server.keys_after(2), taps(&[KEY_A]));
+}
+
+#[test]
+fn a_version_2_keyboard_gets_no_ready() {
+    // Servers built on libei 1.5 or older offer version 2 devices, which
+    // have no ready request. The fake server counts one as a violation.
+    let server = FakeEis::start_with(ServerOptions {
+        device_version: 2,
+        ..Default::default()
+    });
+    let typer = server.connect(EiTypeConfig::default());
+    typer.type_text("a").unwrap();
+    assert_eq!(server.keys_after(2), taps(&[KEY_A]));
+    assert_eq!(server.seen().readies, 0);
+}
+
+#[test]
+fn a_device_added_while_streaming_gets_ready() {
+    let server = FakeEis::start(0);
+    let (input, done) = stream_in_background(server.connect(EiTypeConfig::default()));
+    server.send(Command::AddDevice);
+    server.wait_until("a ready for the second device", |seen| seen.readies == 2);
+    drop(input);
+    finish(&done).1.unwrap();
 }

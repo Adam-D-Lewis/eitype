@@ -50,7 +50,7 @@ mod session;
 mod stream;
 
 use keystroke::{tap_with, Direct, Keystroke, Tap};
-use session::{DeviceState, LayoutSource, SetupEvents};
+use session::{report_device_ready, DeviceState, LayoutSource, SetupEvents};
 
 /// Global tokio runtime for portal connections.
 /// Using a single runtime avoids issues with zbus/DBus connection state
@@ -1234,6 +1234,10 @@ impl EiType {
                 EiEvent::DeviceAdded(device_added) => {
                     let device = &device_added.device;
                     debug!("Device added: {:?}", device.name());
+                    report_device_ready(device.device());
+                    connection
+                        .flush()
+                        .map_err(|e| EiTypeError::Connection(e.to_string()))?;
                 }
 
                 EiEvent::DeviceResumed(device_resumed) => {

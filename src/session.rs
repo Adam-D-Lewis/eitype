@@ -125,6 +125,15 @@ enum Wake {
     Timeout,
 }
 
+/// Tell the server that a device's setup is complete. Version 3 of
+/// `ei_device` requires this in response to `ei_device.done`, and the server
+/// may not resume the device before it. Earlier versions have no such request.
+pub(crate) fn report_device_ready(device: &ei::Device) {
+    if device.version() >= 3 {
+        device.ready();
+    }
+}
+
 fn removed_error() -> EiTypeError {
     EiTypeError::Connection("The EI server removed the keyboard device".to_string())
 }
@@ -212,6 +221,13 @@ impl EiType {
                     ei::device::Event::Paused { serial } => (serial, DeviceState::Paused),
                     ei::device::Event::Resumed { serial } => (serial, DeviceState::Resumed),
                     ei::device::Event::Destroyed { serial } => (serial, DeviceState::Removed),
+                    ei::device::Event::Done => {
+                        // A device the server added after connecting. Only the
+                        // keyboard from connecting gets used, but the server
+                        // still expects a ready for this one.
+                        report_device_ready(&device);
+                        return self.flush_with_retry();
+                    }
                     other => {
                         trace!("Ignoring EI device event: {:?}", other);
                         return Ok(());
