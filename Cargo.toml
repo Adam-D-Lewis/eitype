@@ -36,7 +36,9 @@ thiserror = "2"
 anyhow = "1"
 
 # Async portal support
-ashpd = "0.12"
+# ashpd's remote_desktop module needs screencast too, but its feature doesn't
+# enable it (as of 0.14.3).
+ashpd = { version = "0.14", features = ["remote_desktop", "screencast"] }
 tokio = { version = "1", features = ["rt"] }
 
 # Unix utilities

@@ -872,7 +872,7 @@ fn get_timestamp() -> u64 {
 fn connect_via_portal(
     restore_token: Option<&str>,
 ) -> Result<(UnixStream, Option<String>), EiTypeError> {
-    use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
+    use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions};
     use ashpd::desktop::PersistMode;
 
     info!("Connecting via XDG RemoteDesktop portal...");
@@ -891,22 +891,23 @@ fn connect_via_portal(
         })?;
 
         let session = proxy
-            .create_session()
+            .create_session(Default::default())
             .await
             .map_err(|e| EiTypeError::Connection(format!("Failed to create session: {}", e)))?;
 
         proxy
             .select_devices(
                 &session,
-                DeviceType::Keyboard.into(),
-                restore_token,
-                PersistMode::ExplicitlyRevoked,
+                SelectDevicesOptions::default()
+                    .set_devices(DeviceType::KEYBOARD)
+                    .set_restore_token(restore_token)
+                    .set_persist_mode(PersistMode::ExplicitlyRevoked),
             )
             .await
             .map_err(|e| EiTypeError::Connection(format!("Failed to select devices: {}", e)))?;
 
         let response = proxy
-            .start(&session, None)
+            .start(&session, None, Default::default())
             .await
             .map_err(|e| EiTypeError::Connection(format!("Failed to start session: {}", e)))?
             .response()
@@ -920,7 +921,7 @@ fn connect_via_portal(
         }
 
         let fd = proxy
-            .connect_to_eis(&session)
+            .connect_to_eis(&session, Default::default())
             .await
             .map_err(|e| EiTypeError::Connection(format!("Failed to connect to EIS: {}", e)))?;
 
