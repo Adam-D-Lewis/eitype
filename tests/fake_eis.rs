@@ -495,7 +495,7 @@ impl Session {
     ) -> Self {
         let converter = EisRequestConverter::new(context, response, 1);
         let connection = converter.handle().clone();
-        let seat = connection.add_seat(Some("fake seat"), &[DeviceCapability::Keyboard]);
+        let seat = connection.add_seat(Some("fake seat"), DeviceCapability::Keyboard.into());
         let _ = connection.flush();
         Self {
             converter,
@@ -517,8 +517,7 @@ impl Session {
         while let Some(request) = self.converter.next_request() {
             match request {
                 EisRequest::Bind(bind) => {
-                    let wants_keyboard =
-                        bind.capabilities & (2 << DeviceCapability::Keyboard as u64) != 0;
+                    let wants_keyboard = bind.capabilities.contains(DeviceCapability::Keyboard);
                     if wants_keyboard && self.keyboard.is_none() {
                         self.add_keyboard(setup);
                     }
@@ -635,7 +634,7 @@ impl Session {
         let device = self.seat.add_device(
             Some("fake keyboard"),
             DeviceType::Virtual,
-            &[DeviceCapability::Keyboard],
+            DeviceCapability::Keyboard.into(),
             |device| {
                 let keyboard = device.interface::<eis::Keyboard>().unwrap();
                 keyboard.keymap(KeymapType::Xkb, keymap.size, keymap.file.as_fd());
@@ -685,7 +684,7 @@ impl Session {
             Command::Disconnect => {
                 self.connection.disconnected(
                     eis::connection::DisconnectReason::Disconnected,
-                    "test server shutting down",
+                    Some("test server shutting down"),
                 );
                 let _ = self.connection.flush();
                 return false;

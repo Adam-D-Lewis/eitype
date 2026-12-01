@@ -188,7 +188,7 @@ impl EiType {
                 },
             ) => {
                 let mut message = format!("The EI server ended the session (reason: {:?})", reason);
-                if !explanation.is_empty() {
+                if let Some(explanation) = explanation.filter(|e| !e.is_empty()) {
                     message.push_str(": ");
                     message.push_str(&explanation);
                 }
