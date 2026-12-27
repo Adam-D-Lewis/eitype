@@ -15,14 +15,30 @@ jobs:
         with:
           fetch-depth: 0
 
+      # The wheels bundle the container's libxkbcommon, and eitype needs
+      # libxkbcommon 1.0+ (xkb_keymap_key_get_mods_for_level). The manylinux_2_28
+      # image (AlmaLinux 8) ships an older one, so build on manylinux_2_34
+      # (AlmaLinux 9).
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: x86_64-unknown-linux-gnu
-          manylinux: 2_28
+          manylinux: 2_34
           args: --release --features python -i python3.10 -i python3.11 -i python3.12 -i python3.13 -i python3.14
           before-script-linux: |
             (apt-get update && apt-get install -y libxkbcommon-dev) || yum install -y libxkbcommon-devel || dnf install -y libxkbcommon-devel
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # A plain Python process loads only the wheel's bundled libxkbcommon, so
+      # this fails if that copy lacks a symbol, before anything is published
+      - name: Test wheel import
+        run: |
+          pip install --no-index --find-links target/wheels eitype
+          python -c "import eitype"
 
       - name: Upload wheels
         uses: actions/upload-artifact@v4
@@ -103,6 +119,7 @@ jobs:
           --index-url https://test.pypi.org/simple/ \
           --extra-index-url https://pypi.org/simple \
           eitype==${{ env.EITYPE_TAG }}
+          python -c "import eitype"
 
   release-pypi:
     name: Publish eitype on PyPI
