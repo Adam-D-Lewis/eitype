@@ -123,8 +123,9 @@ class EiType:
         An ``EiType`` instance may be used from a different thread than the one
         that created it (e.g. a worker in a ``ThreadPoolExecutor``). If several
         threads use it, each call waits for its turn, so two texts never get
-        mixed. Other threads keep running while one is in ``type_text()``, except
-        while a modifier is held. While one waits in ``close()``, a second
+        mixed. Other threads keep running while one connects, for example while
+        the user is asked for permission, and while one is in ``type_text()``,
+        except while a modifier is held. While one waits in ``close()``, a second
         ``close()`` waits too, and any other call raises a ``RuntimeError``.
 
         If several threads share an instance, use your own lock around calls that

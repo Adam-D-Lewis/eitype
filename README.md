@@ -262,9 +262,10 @@ for example, create it on one thread and call it from a thread pool — but you 
 **not** call its methods from two threads concurrently.
 
 - **From Python**, this is automatic: each call waits for its turn, so two texts
-  never get mixed. Other threads keep running while one is in `type_text()`, except
-  while a modifier is held. While one waits in `close()`, a second `close()` waits too,
-  and any other call raises a `RuntimeError`.
+  never get mixed. Other threads keep running while one connects, for example while
+  the user is asked for permission, and while one is in `type_text()`, except while a
+  modifier is held. While one waits in `close()`, a second `close()` waits too, and any
+  other call raises a `RuntimeError`.
   If several threads share an instance, use your own lock around calls that belong
   together, such as `hold_modifier()`, `press_key()` and `release_modifiers()`.
   Otherwise another thread's text can get in between.

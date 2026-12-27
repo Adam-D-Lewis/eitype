@@ -1881,11 +1881,13 @@ fn to_py_error(e: EiTypeError) -> PyErr {
 #[pymethods]
 impl PyEiType {
     /// Connect via the XDG RemoteDesktop portal (simple version)
+    ///
+    /// Other Python threads run meanwhile, also while the user is asked for permission.
     #[staticmethod]
     #[pyo3(signature = (config=None))]
-    fn py_connect_portal(config: Option<EiTypeConfig>) -> PyResult<Self> {
+    fn py_connect_portal(py: Python<'_>, config: Option<EiTypeConfig>) -> PyResult<Self> {
         let config = config.unwrap_or_default();
-        EiType::connect_portal(config)
+        py.detach(|| EiType::connect_portal(config))
             .map(Self::new)
             .map_err(to_py_error)
     }
@@ -1894,11 +1896,12 @@ impl PyEiType {
     #[staticmethod]
     #[pyo3(signature = (restore_token=None, config=None))]
     fn py_connect_portal_with_token(
+        py: Python<'_>,
         restore_token: Option<&str>,
         config: Option<EiTypeConfig>,
     ) -> PyResult<(Self, Option<String>)> {
         let config = config.unwrap_or_default();
-        EiType::connect_portal_with_token(config, restore_token)
+        py.detach(|| EiType::connect_portal_with_token(config, restore_token))
             .map(|(typer, token)| (Self::new(typer), token))
             .map_err(to_py_error)
     }
@@ -1906,9 +1909,13 @@ impl PyEiType {
     /// Connect via a Unix socket
     #[staticmethod]
     #[pyo3(signature = (path, config=None))]
-    fn py_connect_socket(path: &str, config: Option<EiTypeConfig>) -> PyResult<Self> {
+    fn py_connect_socket(
+        py: Python<'_>,
+        path: &str,
+        config: Option<EiTypeConfig>,
+    ) -> PyResult<Self> {
         let config = config.unwrap_or_default();
-        EiType::connect_socket(Path::new(path), config)
+        py.detach(|| EiType::connect_socket(Path::new(path), config))
             .map(Self::new)
             .map_err(to_py_error)
     }

@@ -1,10 +1,11 @@
-"""Checks what other threads can do while one types.
+"""Checks what other threads can do while one connects or types.
 
 Run by python_threads_run_while_one_types in close.rs, against its fake EI server:
 type_threads.py SOCKET
 """
 
 import faulthandler
+import socket
 import sys
 import threading
 import time
@@ -12,9 +13,9 @@ from pathlib import Path
 
 from eitype import EiType, EiTypeConfig
 
-socket = sys.argv[1]
+path = sys.argv[1]
 # The server writes every key here: its code when pressed, and 128 more when released.
-keys = Path(socket).with_name("keys")
+keys = Path(path).with_name("keys")
 A, D, E, F, G, H, J, SHIFT = 30, 32, 18, 33, 34, 35, 36, 42
 
 
@@ -28,8 +29,21 @@ faulthandler.dump_traceback_later(30, exit=True)
 # doesn't depend on how fast the computer is.
 sys.setswitchinterval(60)
 
+# Another thread runs while this one connects. It's the server here and hangs up, so if
+# it can't run, this one waits forever.
+with socket.socket(socket.AF_UNIX) as listener:
+    listener.bind(path + "-hangs-up")
+    listener.listen()
+    threading.Thread(target=lambda: listener.accept()[0].close()).start()
+    try:
+        EiType.connect_socket(path + "-hangs-up", EiTypeConfig(layout_index=0))
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("connected to a server that hung up")
+
 # Each letter takes at least 10 ms.
-typer = EiType.connect_socket(socket, EiTypeConfig(layout_index=0, delay_ms=5))
+typer = EiType.connect_socket(path, EiTypeConfig(layout_index=0, delay_ms=5))
 
 
 class Typing(threading.Thread):
