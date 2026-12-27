@@ -34,6 +34,7 @@
 use log::{debug, error, info, trace, warn};
 use reis::ei::{self, handshake::ContextType, keyboard::KeyState};
 use reis::event::{DeviceCapability, EiEvent};
+use reis::PendingRequestResult;
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -44,6 +45,9 @@ use xkbcommon::xkb;
 
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
+
+/// How long closing waits for the EI server to handle the keys sent before it.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Global tokio runtime for portal connections.
 /// Using a single runtime avoids issues with zbus/DBus connection state
@@ -585,6 +589,17 @@ fn poll_for_layout_group(
     }
 }
 
+/// Wait until `fd` is readable (or hung up), a signal arrives, or `timeout` passes.
+fn wait_readable(fd: impl std::os::fd::AsFd, timeout: Duration) -> Result<(), EiTypeError> {
+    use rustix::event::{poll, PollFd, PollFlags};
+
+    let timeout = rustix::time::Timespec::try_from(timeout).ok();
+    match poll(&mut [PollFd::new(&fd, PollFlags::IN)], timeout.as_ref()) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+        Err(e) => Err(EiTypeError::Connection(e.to_string())),
+    }
+}
+
 /// Detect the active keyboard layout index using compositor-specific methods.
 /// Dispatches based on `$XDG_CURRENT_DESKTOP` and `$SWAYSOCK` environment variables.
 fn detect_active_layout_index() -> Option<u32> {
@@ -1116,6 +1131,8 @@ fn compile_default_keymap(xkb_context: &xkb::Context) -> Result<xkb::Keymap, EiT
 #[cfg_attr(feature = "python", pyclass)]
 pub struct EiType {
     connection: reis::event::Connection,
+    /// The EI socket, read by `close` to wait for the server.
+    context: ei::Context,
     device: reis::event::Device,
     keyboard: ei::Keyboard,
     /// xkb keymap + state, behind a lock so `EiType` can be `Send + Sync`
@@ -1289,6 +1306,7 @@ impl EiType {
 
         let mut eitype = Self {
             connection,
+            context,
             device,
             keyboard,
             keymap: Mutex::new(KeymapState::default()),
@@ -1581,12 +1599,72 @@ impl EiType {
         Ok(())
     }
 
+    /// Wait until the EI server has handled every request sent so far, for up to
+    /// `timeout`.
+    ///
+    /// The server handles requests in order, so its answer to a sync request
+    /// means it has handled everything before it.
+    fn wait_until_processed(&self, timeout: Duration) -> Result<(), EiTypeError> {
+        let deadline = Instant::now() + timeout;
+        let callback = self.connection.connection().sync(1);
+        self.flush_with_retry()?;
+
+        loop {
+            // reis may have read messages already, and those don't make the
+            // socket readable, so handle them before waiting on it.
+            let read = self.context.read();
+            while let Some(message) = self.context.pending_event() {
+                match message {
+                    PendingRequestResult::Request(ei::Event::Callback(done, _))
+                        if done == callback =>
+                    {
+                        return Ok(());
+                    }
+                    PendingRequestResult::Request(ei::Event::Connection(
+                        _,
+                        ei::connection::Event::Ping { ping },
+                    )) => {
+                        ping.done(0);
+                        self.flush_with_retry()?;
+                    }
+                    PendingRequestResult::Request(ei::Event::Connection(
+                        _,
+                        ei::connection::Event::Disconnected { explanation, .. },
+                    )) => {
+                        return Err(EiTypeError::Connection(format!(
+                            "the EI server ended the session {}",
+                            explanation
+                        )));
+                    }
+                    PendingRequestResult::ParseError(e) => {
+                        return Err(EiTypeError::Connection(e.to_string()));
+                    }
+                    other => trace!("Ignoring EI message while closing: {:?}", other),
+                }
+            }
+            read.map_err(|e| EiTypeError::Connection(e.to_string()))?;
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(EiTypeError::Connection(format!(
+                    "the EI server didn't confirm the typed keys within {:?}",
+                    timeout
+                )));
+            }
+            wait_readable(&self.context, remaining)?;
+        }
+    }
+
     /// Explicitly close the connection and release all resources.
     ///
     /// This method should be called when you're done with the EiType instance,
     /// especially before attempting to create a new connection. While the Drop
     /// implementation will clean up automatically, calling close() explicitly
     /// ensures proper cleanup and avoids potential issues with reconnection.
+    ///
+    /// This waits (for up to 5 seconds) until the EI server has handled every key
+    /// sent so far. Without that, exiting right after typing can lose the end of
+    /// the text, because the desktop may drop unhandled keys once the process is gone.
     ///
     /// After calling close(), this instance should not be used anymore.
     pub fn close(&mut self) {
@@ -1602,6 +1680,11 @@ impl EiType {
 
         // Stop emulating
         let _ = self.stop_emulating();
+
+        // Give the server time to handle everything sent so far
+        if let Err(e) = self.wait_until_processed(CLOSE_TIMEOUT) {
+            warn!("Some keys may not have been typed: {}", e);
+        }
 
         // Send disconnect request to the EI server
         // This tells the server we're intentionally disconnecting
