@@ -34,6 +34,7 @@
 use log::{debug, error, info, trace, warn};
 use reis::ei::{self, handshake::ContextType, keyboard::KeyState};
 use reis::event::{DeviceCapability, EiEvent};
+use reis::PendingRequestResult;
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -1105,6 +1106,11 @@ fn compile_default_keymap(xkb_context: &xkb::Context) -> Result<xkb::Keymap, EiT
 // Main EiType Struct
 // ============================================================================
 
+/// How long [`EiType::close`] waits for the EI server to process the last keys.
+/// It normally answers within a few milliseconds; the limit only keeps a server
+/// that is stuck from blocking the caller forever.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Main interface for typing text via EI protocol.
 ///
 /// # Thread safety
@@ -1115,6 +1121,8 @@ fn compile_default_keymap(xkb_context: &xkb::Context) -> Result<xkb::Keymap, EiT
 /// for the one caveat (concurrent typing interleaves keystrokes).
 #[cfg_attr(feature = "python", pyclass)]
 pub struct EiType {
+    /// The EI socket, read when closing to wait for the server.
+    context: ei::Context,
     connection: reis::event::Connection,
     device: reis::event::Device,
     keyboard: ei::Keyboard,
@@ -1288,6 +1296,7 @@ impl EiType {
         info!("Using layout index: {}", layout_index);
 
         let mut eitype = Self {
+            context,
             connection,
             device,
             keyboard,
@@ -1581,12 +1590,86 @@ impl EiType {
         Ok(())
     }
 
+    /// Wait until the EI server has processed everything sent so far, for at
+    /// most `timeout`.
+    ///
+    /// `ei_connection.sync` asks the server for a callback, which it sends only
+    /// after handling every earlier request.
+    fn wait_for_server(&self, timeout: Duration) -> Result<(), EiTypeError> {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        use rustix::io::Errno;
+
+        let deadline = Instant::now() + timeout;
+        let callback = self.connection.connection().sync(1);
+        self.flush_with_retry()?;
+
+        loop {
+            // reis buffers all it reads, and the socket doesn't show as readable
+            // for messages waiting there, so handle those before polling.
+            while let Some(message) = self.context.pending_event() {
+                match message {
+                    PendingRequestResult::Request(ei::Event::Callback(
+                        done,
+                        ei::callback::Event::Done { .. },
+                    )) if done == callback => return Ok(()),
+                    PendingRequestResult::Request(ei::Event::Connection(
+                        _,
+                        ei::connection::Event::Ping { ping },
+                    )) => {
+                        ping.done(0);
+                        self.flush_with_retry()?;
+                    }
+                    PendingRequestResult::Request(ei::Event::Connection(
+                        _,
+                        ei::connection::Event::Disconnected { reason, .. },
+                    )) => {
+                        return Err(EiTypeError::Connection(format!(
+                            "the EI server ended the session ({:?})",
+                            reason
+                        )));
+                    }
+                    PendingRequestResult::ParseError(e) => {
+                        return Err(EiTypeError::Connection(e.to_string()))
+                    }
+                    other => trace!("Ignoring while closing: {:?}", other),
+                }
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(EiTypeError::Connection(format!(
+                    "the EI server didn't answer within {:?}",
+                    timeout
+                )));
+            }
+            let remaining = Timespec {
+                tv_sec: remaining.as_secs() as _,
+                tv_nsec: remaining.subsec_nanos() as _,
+            };
+            match poll(
+                &mut [PollFd::new(&self.context, PollFlags::IN)],
+                Some(&remaining),
+            ) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Ok(_) => {}
+                Err(e) => return Err(EiTypeError::Connection(e.to_string())),
+            }
+            self.context
+                .read()
+                .map_err(|e| EiTypeError::Connection(e.to_string()))?;
+        }
+    }
+
     /// Explicitly close the connection and release all resources.
     ///
     /// This method should be called when you're done with the EiType instance,
     /// especially before attempting to create a new connection. While the Drop
     /// implementation will clean up automatically, calling close() explicitly
     /// ensures proper cleanup and avoids potential issues with reconnection.
+    ///
+    /// It first waits until the EI server has processed every key sent, normally
+    /// a few milliseconds and at most 5 seconds. Without that, a program that
+    /// exits right after typing can lose the end of the text.
     ///
     /// After calling close(), this instance should not be used anymore.
     pub fn close(&mut self) {
@@ -1600,8 +1683,14 @@ impl EiType {
         // Release any held modifiers
         let _ = self.release_modifiers();
 
-        // Stop emulating
-        let _ = self.stop_emulating();
+        // Stop emulating, then wait for the server to catch up: GNOME drops the
+        // keys it hasn't processed yet when the process exits (#28). If sending
+        // already fails, the connection is gone and there is nothing to wait for.
+        if self.stop_emulating().is_ok() {
+            if let Err(e) = self.wait_for_server(CLOSE_TIMEOUT) {
+                warn!("The end of the typed text may be missing: {}", e);
+            }
+        }
 
         // Send disconnect request to the EI server
         // This tells the server we're intentionally disconnecting
@@ -1699,6 +1788,9 @@ impl EiType {
     /// especially before attempting to create a new connection. While the
     /// destructor will clean up automatically, calling close() explicitly
     /// ensures proper cleanup and avoids potential issues with reconnection.
+    ///
+    /// It first waits until the EI server has processed every key sent, normally
+    /// a few milliseconds and at most 5 seconds.
     ///
     /// After calling close(), this instance should not be used anymore.
     #[pyo3(name = "close")]
