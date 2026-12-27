@@ -10,7 +10,7 @@ A library and CLI tool for typing text using the Emulated Input (EI) protocol on
 - XDG RemoteDesktop portal support with session persistence
 - Direct socket connection support
 - Configurable delay between key events
-- Keyboard layout configuration via CLI or environment variables
+- Follows the compositor's keyboard layout (including multi-layout setups); CLI flags and environment variables set a fallback for EI servers that provide no keymap
 - **Python bindings** for use in Python applications
 - **Rust library** for integration into other Rust projects
 
@@ -148,33 +148,36 @@ Supported modifier names (case-insensitive):
 
 ## Keyboard Layout
 
-eitype uses XKB for keyboard layout handling. The keymap is determined in the following order:
+eitype types a character by looking it up in an XKB keymap and sending the keys that produce it. The compositor (the EI server) interprets those keys with its own keymap, and the EI protocol gives clients no way to replace it, so eitype has to use the same keymap as the compositor. It picks the keymap in this order:
 
-1. **EI server keymap** - If the EI server provides a keymap, it is used automatically
-2. **CLI/environment configuration** - If no server keymap, uses specified layout
-3. **System default** - Falls back to the system's default XKB configuration
+1. **EI server keymap** - If the EI server provides a keymap, it is always used. Layout settings passed as CLI flags or set in `EiTypeConfig` are then ignored, and eitype logs a warning that names them. The `XKB_DEFAULT_*` environment variables have no effect in this case.
+2. **Fallback settings** - Only if the server provides no keymap: a keymap built from `--layout`, `--variant`, `--model` and `--options` (or the same `EiTypeConfig` fields), combined with the `XKB_DEFAULT_*` environment variables as described [below](#environment-variables).
+3. **System default** - Otherwise, libxkbcommon's default keymap, which honors the `XKB_DEFAULT_*` environment variables.
 
-### CLI Options
+So these settings can't change the layout you type in: to type in another layout, switch layouts in your desktop settings. If the compositor's keymap has several layouts, `--layout-index` picks one (see below).
+
+### Fallback Layout Options
+
+If your EI server provides no keymap, use these options to tell eitype which layout the compositor uses:
 
 ```bash
-# Use German keyboard layout
+# The compositor uses a German layout
 eitype -l de "Hallo Welt"
 
-# Use US Dvorak layout
+# The compositor uses US Dvorak
 eitype -l us --variant dvorak "Hello"
 
 # Full XKB configuration
 eitype -l us --variant dvorak --model pc104 --options "ctrl:nocaps" "Hello"
-
-# Select a specific layout index when multiple layouts are available
-eitype --layout-index 1 "Hello"
 ```
+
+If they don't match the compositor's layout, some characters come out wrong.
 
 ### Multi-Layout Keymaps
 
-When the EI server provides a keymap with multiple layouts (e.g., Dvorak + QWERTY), eitype uses layout index 0 by default. This is typically correct since layout 0 is the first/active layout.
+The EI server's keymap can contain several layouts (e.g., Dvorak + QWERTY), and the compositor interprets keys with whichever one is active. eitype detects the active layout from the EI server. If the server doesn't report it, eitype asks GNOME, KDE, or Sway, and if that fails too, it uses the first layout (index 0).
 
-If you need to use a different layout, specify it with `--layout-index`:
+If eitype picks the wrong layout, specify it with `--layout-index`:
 
 ```bash
 # Use the second layout (index 1)
@@ -185,7 +188,7 @@ Use `-vv` to see all available layouts in the keymap.
 
 ### Environment Variables
 
-You can also set keyboard layout via environment variables (CLI options take precedence):
+The fallback can also come from the standard XKB environment variables. eitype doesn't read them itself: libxkbcommon does, only when eitype has to build a keymap because the EI server provides none, and only for settings not passed as CLI options. When the server provides a keymap, they have no effect, and eitype doesn't warn about them.
 
 - `XKB_DEFAULT_LAYOUT` - Keyboard layout (e.g., "us", "de", "fr")
 - `XKB_DEFAULT_VARIANT` - Layout variant (e.g., "dvorak", "colemak", "nodeadkeys")
@@ -193,14 +196,25 @@ You can also set keyboard layout via environment variables (CLI options take pre
 - `XKB_DEFAULT_OPTIONS` - XKB options (e.g., "ctrl:nocaps")
 - `XKB_DEFAULT_RULES` - XKB rules file
 
+CLI options take precedence over the variables, but libxkbcommon treats layout and variant as a pair:
+
+- `XKB_DEFAULT_VARIANT` only applies together with `XKB_DEFAULT_LAYOUT`, and not to a layout given with `--layout`. To use a variant with `--layout`, pass `--variant` too.
+- `--variant` only takes effect together with `--layout`.
+
 ```bash
-# Set German layout via environment
+# Fall back to a German layout via the environment
 export XKB_DEFAULT_LAYOUT=de
 eitype "Hallo"
 
-# Override with CLI
-XKB_DEFAULT_LAYOUT=de eitype -l fr "Bonjour"  # Uses French layout
+# A CLI option overrides the environment variable
+XKB_DEFAULT_LAYOUT=de eitype -l fr "Bonjour"  # French fallback instead of German
+
+# --layout doesn't inherit XKB_DEFAULT_VARIANT
+XKB_DEFAULT_LAYOUT=us XKB_DEFAULT_VARIANT=dvorak eitype -l us "Hello"  # plain US fallback
+eitype -l us --variant dvorak "Hello"                                  # US Dvorak fallback
 ```
+
+In Python and Rust, the same applies to the `layout`, `variant`, `model` and `options` fields of `EiTypeConfig`, and `layout_index` is the equivalent of `--layout-index`.
 
 ## Python Usage
 
@@ -213,7 +227,7 @@ typer.type_text("Hello from Python!")
 typer.press_key("Return")
 
 # With custom configuration
-config = EiTypeConfig(layout="de", delay_ms=10)
+config = EiTypeConfig(delay_ms=10)
 typer = EiType.connect_portal(config)
 typer.type_text("Hallo Welt!")
 
