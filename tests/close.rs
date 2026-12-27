@@ -11,7 +11,7 @@ use reis::request::{Device, DeviceCapability, EisRequest, EisRequestConverter, S
 use reis::PendingRequestResult;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
@@ -24,6 +24,10 @@ const TEXT: &str = "the quick brown fox";
 enum OnSync {
     /// Answer late, like a desktop that is still working through the keys.
     AnswerLate,
+    /// Create a file `asked` beside the socket, and answer once there is a file
+    /// `answer`. For a client in another process, which can wait for the one and
+    /// create the other.
+    AnswerWhenTold,
     /// Ping the client, and answer only once it has replied.
     PingFirst,
     /// Never answer, like a desktop that is stuck.
@@ -64,9 +68,10 @@ impl FakeServer {
         std::fs::create_dir(&dir).expect("create a directory for the socket");
         let socket = dir.join("eis");
         let listener = UnixListener::bind(&socket).expect("bind the socket");
+        let files = dir.clone();
         let thread = thread::spawn(move || {
             let (client, _) = listener.accept().expect("accept the client");
-            serve(client, on_sync)
+            serve(client, on_sync, &files)
         });
         Self {
             dir,
@@ -105,7 +110,7 @@ fn readable(context: &eis::Context, timeout: Duration) -> bool {
 const ANSWER_DELAY: Duration = Duration::from_millis(300);
 
 /// Offer a keyboard to one client, and record what it does until it leaves.
-fn serve(client: UnixStream, on_sync: OnSync) -> Vec<Seen> {
+fn serve(client: UnixStream, on_sync: OnSync, files: &Path) -> Vec<Seen> {
     let context = eis::Context::new(client).expect("create the server context");
     let mut handshaker = EisHandshaker::new(&context, 1);
     let mut session: Option<(EisRequestConverter, Seat)> = None;
@@ -124,6 +129,11 @@ fn serve(client: UnixStream, on_sync: OnSync) -> Vec<Seen> {
         };
         if !readable(&context, patience) {
             assert!(answer_at.is_some(), "the client went quiet; saw {:?}", seen);
+            if matches!(on_sync, OnSync::AnswerWhenTold) && !files.join("answer").exists() {
+                let (_, at) = unanswered.as_mut().unwrap();
+                *at = Some(Instant::now() + Duration::from_millis(10));
+                continue;
+            }
             unanswered.take().unwrap().0.done(0);
             seen.push(Seen::Answered);
             let _ = context.flush();
@@ -152,6 +162,10 @@ fn serve(client: UnixStream, on_sync: OnSync) -> Vec<Seen> {
                     match on_sync {
                         OnSync::AnswerLate => {
                             unanswered = Some((callback, Some(Instant::now() + ANSWER_DELAY)));
+                        }
+                        OnSync::AnswerWhenTold => {
+                            std::fs::write(files.join("asked"), "").expect("create a file");
+                            unanswered = Some((callback, Some(Instant::now())));
                         }
                         OnSync::PingFirst => {
                             converter.handle().connection().ping(1);
@@ -338,4 +352,29 @@ fn close_gives_up_in_time_if_nothing_can_be_sent() {
     let took = start.elapsed();
     let _ = std::fs::remove_dir_all(&server.dir);
     assert!(took < Duration::from_secs(6), "close() took {:?}", took);
+}
+
+/// Needs a Python with eitype installed, so it only runs on request:
+/// ```sh
+/// EITYPE_TEST_PYTHON=python cargo test --test close -- --ignored
+/// ```
+#[test]
+#[ignore = "needs EITYPE_TEST_PYTHON, a Python with eitype installed"]
+fn python_threads_run_while_close_waits() {
+    let python = std::env::var("EITYPE_TEST_PYTHON").expect("EITYPE_TEST_PYTHON is not set");
+    for how in ["close", "with"] {
+        let server = FakeServer::start(OnSync::AnswerWhenTold);
+        let status = Command::new(&python)
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/close_threads.py"
+            ))
+            .arg(&server.socket)
+            .arg(how)
+            .status()
+            .expect("run Python");
+        assert!(status.success(), "{}: {:?}", how, status);
+        // One sync and nothing after the text, whatever the other thread tried.
+        assert_eq!(server.finish(), waited_for_all_keys(), "{}", how);
+    }
 }

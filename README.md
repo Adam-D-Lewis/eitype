@@ -264,6 +264,8 @@ for example, create it on one thread and call it from a thread pool — but you 
 - **From Python**, this is automatic on standard CPython: the GIL serializes every
   call. On a free-threaded (no-GIL) interpreter the GIL no longer protects you, so
   wrap the instance in your own lock if more than one thread can reach it.
+  The exception is `close()`, which lets other threads run while it waits: a second
+  `close()` waits too, and any other call raises a `RuntimeError`.
 - **From Rust**, serialize access yourself (e.g. behind a `Mutex`) when sharing an
   instance across threads.
 

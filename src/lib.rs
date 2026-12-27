@@ -1755,36 +1755,46 @@ impl EiType {
 
     /// Type a string of text
     #[pyo3(name = "type_text")]
-    fn py_type_text(&self, text: &str) -> PyResult<()> {
-        self.type_text(text)
+    fn py_type_text(slf: &Bound<'_, Self>, text: &str) -> PyResult<()> {
+        slf.try_borrow()
+            .map_err(|_| closing_error())?
+            .type_text(text)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Press and release a special key
     #[pyo3(name = "press_key")]
-    fn py_press_key(&self, key_name: &str) -> PyResult<()> {
-        self.press_key(key_name)
+    fn py_press_key(slf: &Bound<'_, Self>, key_name: &str) -> PyResult<()> {
+        slf.try_borrow()
+            .map_err(|_| closing_error())?
+            .press_key(key_name)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Hold a modifier key
     #[pyo3(name = "hold_modifier")]
-    fn py_hold_modifier(&mut self, mod_name: &str) -> PyResult<()> {
-        self.hold_modifier(mod_name)
+    fn py_hold_modifier(slf: &Bound<'_, Self>, mod_name: &str) -> PyResult<()> {
+        slf.try_borrow_mut()
+            .map_err(|_| closing_error())?
+            .hold_modifier(mod_name)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Press and release a modifier key
     #[pyo3(name = "press_modifier")]
-    fn py_press_modifier(&self, mod_name: &str) -> PyResult<()> {
-        self.press_modifier(mod_name)
+    fn py_press_modifier(slf: &Bound<'_, Self>, mod_name: &str) -> PyResult<()> {
+        slf.try_borrow()
+            .map_err(|_| closing_error())?
+            .press_modifier(mod_name)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Release all held modifiers
     #[pyo3(name = "release_modifiers")]
-    fn py_release_modifiers(&mut self) -> PyResult<()> {
-        self.release_modifiers()
+    fn py_release_modifiers(slf: &Bound<'_, Self>) -> PyResult<()> {
+        slf.try_borrow_mut()
+            .map_err(|_| closing_error())?
+            .release_modifiers()
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -1797,12 +1807,14 @@ impl EiType {
     ///
     /// It first waits until the EI server has processed every key sent, normally
     /// a few milliseconds and at most 5 seconds. Other Python threads keep
-    /// running meanwhile, which they don't if the object is only deleted.
+    /// running meanwhile, which they don't if the object is only deleted. If one
+    /// of them also calls close(), that call returns once the connection is
+    /// closed. The other methods raise a RuntimeError during the wait.
     ///
     /// After calling close(), this instance should not be used anymore.
     #[pyo3(name = "close")]
-    fn py_close(&mut self, py: Python<'_>) {
-        py.detach(|| self.close());
+    fn py_close(slf: &Bound<'_, Self>) -> PyResult<()> {
+        close_without_gil(slf)
     }
 
     /// Context manager entry - returns self for use with `with` statement.
@@ -1820,15 +1832,42 @@ impl EiType {
     /// ```
     #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
     fn __exit__(
-        &mut self,
-        py: Python<'_>,
+        slf: &Bound<'_, Self>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
-    ) -> bool {
-        py.detach(|| self.close());
-        false // Don't suppress exceptions
+    ) -> PyResult<bool> {
+        close_without_gil(slf)?;
+        Ok(false) // Don't suppress exceptions
     }
+}
+
+/// Close the connection while other Python threads run. If one of them is closing
+/// it already, wait until it has.
+#[cfg(feature = "python")]
+fn close_without_gil(slf: &Bound<'_, EiType>) -> PyResult<()> {
+    let py = slf.py();
+    // Longer than close() takes, so this only ends the wait if something else
+    // keeps the connection borrowed.
+    let deadline = Instant::now() + CLOSE_TIMEOUT + Duration::from_secs(1);
+    loop {
+        match slf.try_borrow_mut() {
+            Ok(mut typer) => {
+                let typer = &mut *typer;
+                py.detach(|| typer.close());
+                return Ok(());
+            }
+            Err(e) if Instant::now() >= deadline => return Err(e.into()),
+            Err(_) => py.detach(|| std::thread::sleep(Duration::from_millis(5))),
+        }
+    }
+}
+
+/// The error for using a connection that another thread is closing. Only close()
+/// lets other threads run, so nothing else can keep it borrowed under the GIL.
+#[cfg(feature = "python")]
+fn closing_error() -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err("another thread is closing this connection")
 }
 
 #[cfg(feature = "python")]
