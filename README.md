@@ -261,11 +261,13 @@ typer.type_text("No dialog this time!")
 for example, create it on one thread and call it from a thread pool — but you must
 **not** call its methods from two threads concurrently.
 
-- **From Python**, this is automatic on standard CPython: the GIL serializes every
-  call. On a free-threaded (no-GIL) interpreter the GIL no longer protects you, so
-  wrap the instance in your own lock if more than one thread can reach it.
-  The exception is `close()`, which lets other threads run while it waits: a second
-  `close()` waits too, and any other call raises a `RuntimeError`.
+- **From Python**, this is automatic: each call waits for its turn, so two texts
+  never get mixed. Other threads keep running while one is in `type_text()`, except
+  while a modifier is held. While one waits in `close()`, a second `close()` waits too,
+  and any other call raises a `RuntimeError`.
+  If several threads share an instance, use your own lock around calls that belong
+  together, such as `hold_modifier()`, `press_key()` and `release_modifiers()`.
+  Otherwise another thread's text can get in between.
 - **From Rust**, serialize access yourself (e.g. behind a `Mutex`) when sharing an
   instance across threads.
 
