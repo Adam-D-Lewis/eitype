@@ -30,6 +30,8 @@ enum OnSync {
     Ignore,
     /// Close the connection instead of answering.
     HangUp,
+    /// Read nothing more once the keyboard is ready, so that the socket fills up.
+    StopReading,
     /// Pause the keyboard just before answering, like a desktop that locks.
     PauseFirst,
     /// Be gone already: leave right after the last key of [`TEXT`].
@@ -41,8 +43,6 @@ enum OnSync {
 enum Seen {
     Keys(usize),
     Sync,
-    /// The client sent something, or left, before its sync was answered.
-    DidNotWait,
     Answered,
     Disconnect,
 }
@@ -101,21 +101,34 @@ fn readable(context: &eis::Context, timeout: Duration) -> bool {
     poll(&mut fds, Some(&timeout)).expect("poll the client") > 0
 }
 
+/// How long the server takes to answer with [`OnSync::AnswerLate`].
+const ANSWER_DELAY: Duration = Duration::from_millis(300);
+
 /// Offer a keyboard to one client, and record what it does until it leaves.
 fn serve(client: UnixStream, on_sync: OnSync) -> Vec<Seen> {
     let context = eis::Context::new(client).expect("create the server context");
     let mut handshaker = EisHandshaker::new(&context, 1);
     let mut session: Option<(EisRequestConverter, Seat)> = None;
-    let mut unanswered: Option<Callback> = None;
+    // A sync waiting for its answer, and when to give it (None: after a pong).
+    // Meanwhile the client's requests are still handled in order, so anything it
+    // sends before the answer is recorded before it.
+    let mut unanswered: Option<(Callback, Option<Instant>)> = None;
     let mut keyboard: Option<Device> = None;
     let mut seen = Vec::new();
 
     loop {
-        assert!(
-            readable(&context, Duration::from_secs(20)),
-            "the client went quiet; saw {:?}",
-            seen
-        );
+        let answer_at = unanswered.as_ref().and_then(|(_, at)| *at);
+        let patience = match answer_at {
+            Some(at) => at.saturating_duration_since(Instant::now()),
+            None => Duration::from_secs(20),
+        };
+        if !readable(&context, patience) {
+            assert!(answer_at.is_some(), "the client went quiet; saw {:?}", seen);
+            unanswered.take().unwrap().0.done(0);
+            seen.push(Seen::Answered);
+            let _ = context.flush();
+            continue;
+        }
         if context.read().is_err() {
             return seen; // The client left.
         }
@@ -138,19 +151,17 @@ fn serve(client: UnixStream, on_sync: OnSync) -> Vec<Seen> {
                     seen.push(Seen::Sync);
                     match on_sync {
                         OnSync::AnswerLate => {
-                            if readable(&context, Duration::from_millis(300)) {
-                                seen.push(Seen::DidNotWait);
-                            }
-                            callback.done(0);
-                            seen.push(Seen::Answered);
+                            unanswered = Some((callback, Some(Instant::now() + ANSWER_DELAY)));
                         }
                         OnSync::PingFirst => {
                             converter.handle().connection().ping(1);
-                            unanswered = Some(callback);
+                            unanswered = Some((callback, None));
                         }
                         OnSync::Ignore => {}
                         OnSync::HangUp => return seen,
-                        OnSync::AlreadyGone => unreachable!("left before the sync"),
+                        OnSync::AlreadyGone | OnSync::StopReading => {
+                            unreachable!("doesn't get as far as the sync")
+                        }
                         OnSync::PauseFirst => {
                             keyboard.as_ref().expect("no keyboard yet").paused();
                             callback.done(0);
@@ -159,7 +170,7 @@ fn serve(client: UnixStream, on_sync: OnSync) -> Vec<Seen> {
                     }
                 }
                 eis::Request::Pingpong(..) => {
-                    if let Some(callback) = unanswered.take() {
+                    if let Some((callback, _)) = unanswered.take() {
                         callback.done(0);
                         seen.push(Seen::Answered);
                     }
@@ -177,6 +188,12 @@ fn serve(client: UnixStream, on_sync: OnSync) -> Vec<Seen> {
                         );
                         device.resumed();
                         keyboard = Some(device);
+                        if matches!(on_sync, OnSync::StopReading) {
+                            let _ = context.flush();
+                            // Longer than the client takes to give up.
+                            thread::sleep(Duration::from_secs(15));
+                            return seen;
+                        }
                     }
                     EisRequest::KeyboardKey(key) if key.state == KeyState::Press => {
                         if let Some(Seen::Keys(count)) = seen.last_mut() {
@@ -304,4 +321,21 @@ fn close_does_not_wait_for_a_paused_keyboard() {
     assert!(start.elapsed() < Duration::from_secs(2));
     drop(typer);
     assert_eq!(server.finish(), waited_for_all_keys());
+}
+
+/// Sending can block too, and must not add to the time spent waiting.
+#[test]
+fn close_gives_up_in_time_if_nothing_can_be_sent() {
+    let server = FakeServer::start(OnSync::StopReading);
+    let mut typer = server.connect();
+    typer.hold_modifier("shift").unwrap();
+    typer.hold_modifier("ctrl").unwrap();
+    typer
+        .type_text(&TEXT.repeat(2000))
+        .expect_err("the socket should fill up");
+    let start = Instant::now();
+    typer.close();
+    let took = start.elapsed();
+    let _ = std::fs::remove_dir_all(&server.dir);
+    assert!(took < Duration::from_secs(6), "close() took {:?}", took);
 }

@@ -1361,12 +1361,6 @@ impl EiType {
         self.flush_with_retry()
     }
 
-    fn stop_emulating(&mut self) -> Result<(), EiTypeError> {
-        let serial = self.connection.serial();
-        self.device.device().stop_emulating(serial);
-        self.flush_with_retry()
-    }
-
     fn send_frame(&self) -> Result<(), EiTypeError> {
         let serial = self.connection.serial();
         let timestamp = get_timestamp();
@@ -1590,19 +1584,16 @@ impl EiType {
         Ok(())
     }
 
-    /// Wait until the EI server has processed everything sent so far, for at
-    /// most `timeout`.
+    /// Send everything still queued, then wait until the EI server has processed
+    /// it, until `deadline` at the latest.
     ///
     /// `ei_connection.sync` asks the server for a callback, which it sends only
     /// after handling every earlier request.
-    fn wait_for_server(&self, timeout: Duration) -> Result<(), EiTypeError> {
+    fn wait_for_server(&self, deadline: Instant) -> Result<(), EiTypeError> {
         use rustix::event::{poll, PollFd, PollFlags, Timespec};
         use rustix::io::Errno;
 
-        let deadline = Instant::now() + timeout;
         let callback = self.connection.connection().sync(1);
-        self.flush_with_retry()?;
-
         loop {
             // reis buffers all it reads, and the socket doesn't show as readable
             // for messages waiting there, so handle those before polling.
@@ -1615,10 +1606,7 @@ impl EiType {
                     PendingRequestResult::Request(ei::Event::Connection(
                         _,
                         ei::connection::Event::Ping { ping },
-                    )) => {
-                        ping.done(0);
-                        self.flush_with_retry()?;
-                    }
+                    )) => ping.done(0), // Sent by the flush below.
                     PendingRequestResult::Request(ei::Event::Connection(
                         _,
                         ei::connection::Event::Disconnected { reason, .. },
@@ -1635,25 +1623,35 @@ impl EiType {
                 }
             }
 
+            // Not flush_with_retry(): its own waiting would ignore the deadline.
+            // What doesn't fit in the socket yet stays queued for the next round.
+            let interest = match self.connection.flush() {
+                Ok(()) => PollFlags::IN,
+                Err(e) if e.raw_os_error() == Errno::AGAIN.raw_os_error() => {
+                    PollFlags::IN | PollFlags::OUT
+                }
+                Err(e) => return Err(EiTypeError::Connection(e.to_string())),
+            };
+
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(EiTypeError::Connection(format!(
-                    "the EI server didn't answer within {:?}",
-                    timeout
-                )));
+                return Err(EiTypeError::Connection(
+                    "the EI server didn't answer in time".to_string(),
+                ));
             }
             let remaining = Timespec {
                 tv_sec: remaining.as_secs() as _,
                 tv_nsec: remaining.subsec_nanos() as _,
             };
             match poll(
-                &mut [PollFd::new(&self.context, PollFlags::IN)],
+                &mut [PollFd::new(&self.context, interest)],
                 Some(&remaining),
             ) {
                 Ok(0) | Err(Errno::INTR) => continue,
                 Ok(_) => {}
                 Err(e) => return Err(EiTypeError::Connection(e.to_string())),
             }
+            // Reads nothing, without an error, if the socket is only writable.
             self.context
                 .read()
                 .map_err(|e| EiTypeError::Connection(e.to_string()))?;
@@ -1680,16 +1678,20 @@ impl EiType {
 
         debug!("Closing EiType connection");
 
-        // Release any held modifiers
-        let _ = self.release_modifiers();
+        // Release any held modifiers and stop emulating. These are only queued
+        // here: wait_for_server sends them, so that one deadline covers it all.
+        let serial = self.connection.serial();
+        for keycode in self.held_modifiers.drain(..).rev() {
+            debug!("Releasing held modifier keycode {}", keycode);
+            self.keyboard.key(keycode, KeyState::Released);
+            self.device.device().frame(serial, get_timestamp());
+        }
+        self.device.device().stop_emulating(serial);
 
-        // Stop emulating, then wait for the server to catch up: GNOME drops the
-        // keys it hasn't processed yet when the process exits (#28). If sending
-        // already fails, the connection is gone and there is nothing to wait for.
-        if self.stop_emulating().is_ok() {
-            if let Err(e) = self.wait_for_server(CLOSE_TIMEOUT) {
-                warn!("The end of the typed text may be missing: {}", e);
-            }
+        // Wait for the server to catch up: GNOME drops the keys it hasn't
+        // processed yet when the process exits (#28).
+        if let Err(e) = self.wait_for_server(Instant::now() + CLOSE_TIMEOUT) {
+            warn!("The end of the typed text may be missing: {}", e);
         }
 
         // Send disconnect request to the EI server
@@ -1705,6 +1707,10 @@ impl EiType {
 
 impl Drop for EiType {
     fn drop(&mut self) {
+        // Don't release or take the GIL here, unlike in py_close(): this may run on
+        // a Rust thread that doesn't hold it, while whoever does waits for this
+        // thread. So when Python drops the last reference without close(), its
+        // other threads wait too.
         // Use close() which handles all cleanup including EI disconnect
         self.close();
     }
@@ -1790,12 +1796,13 @@ impl EiType {
     /// ensures proper cleanup and avoids potential issues with reconnection.
     ///
     /// It first waits until the EI server has processed every key sent, normally
-    /// a few milliseconds and at most 5 seconds.
+    /// a few milliseconds and at most 5 seconds. Other Python threads keep
+    /// running meanwhile, which they don't if the object is only deleted.
     ///
     /// After calling close(), this instance should not be used anymore.
     #[pyo3(name = "close")]
-    fn py_close(&mut self) {
-        self.close();
+    fn py_close(&mut self, py: Python<'_>) {
+        py.detach(|| self.close());
     }
 
     /// Context manager entry - returns self for use with `with` statement.
@@ -1814,11 +1821,12 @@ impl EiType {
     #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
     fn __exit__(
         &mut self,
+        py: Python<'_>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
     ) -> bool {
-        self.close();
+        py.detach(|| self.close());
         false // Don't suppress exceptions
     }
 }
