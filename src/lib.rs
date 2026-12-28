@@ -40,6 +40,12 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+#[cfg(feature = "python")]
+use std::{
+    collections::VecDeque,
+    sync::{Condvar, MutexGuard},
+    thread::ThreadId,
+};
 use thiserror::Error;
 use xkbcommon::xkb;
 
@@ -1119,7 +1125,6 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// (e.g. a thread pool). The non-thread-safe xkbcommon objects are held behind an
 /// internal lock, so access is serialized automatically. See the crate-level docs
 /// for the one caveat (concurrent typing interleaves keystrokes).
-#[cfg_attr(feature = "python", pyclass)]
 pub struct EiType {
     /// The EI socket, read when closing to wait for the server.
     context: ei::Context,
@@ -1707,9 +1712,9 @@ impl EiType {
 
 impl Drop for EiType {
     fn drop(&mut self) {
-        // Don't release or take the GIL here, unlike in py_close(): this may run on
-        // a Rust thread that doesn't hold it, while whoever does waits for this
-        // thread. So when Python drops the last reference without close(), its
+        // Don't release or take the GIL here, unlike in PyEiType::close(): this may
+        // run on a Rust thread that doesn't hold it, while whoever does waits for
+        // this thread. So when Python drops the last reference without close(), its
         // other threads wait too.
         // Use close() which handles all cleanup including EI disconnect
         self.close();
@@ -1720,82 +1725,238 @@ impl Drop for EiType {
 // Python Bindings
 // ============================================================================
 
+/// How long a thread that waits for its turn lets another one hold a modifier. The
+/// limit only matters if release_modifiers() never comes.
+#[cfg(feature = "python")]
+const HOLD_PATIENCE: Duration = Duration::from_secs(2);
+
+/// A connection to an EI server, for typing text and pressing keys.
+///
+/// Several threads can use it. Each call waits for its turn, so texts don't get
+/// mixed, and other Python threads run while one is in type_text() or close().
+#[cfg(feature = "python")]
+#[pyclass(name = "EiType", frozen)]
+struct PyEiType {
+    /// Only locked during a [`Turn`].
+    typer: Mutex<EiType>,
+    line: Mutex<Line>,
+    line_moved: Condvar,
+}
+
+/// Who may use the connection.
+///
+/// Calls that belong together should stay together, as far as that's possible without
+/// knowing which ones do. So a thread that waited only starts its turn once it has the
+/// GIL, which the last one may keep for its next call, and once no modifier is held.
+#[cfg(feature = "python")]
+#[derive(Default)]
+struct Line {
+    /// Whether it's a thread's turn now.
+    busy: bool,
+    /// Whether a modifier was held when the last turn ended.
+    holding: bool,
+    /// Whether the thread whose turn it is closes the connection.
+    closing: bool,
+    /// The threads waiting for their turn, the next one first. Without an order, a
+    /// thread that types in a loop could overtake the others many times.
+    waiting: VecDeque<ThreadId>,
+}
+
+/// The right to use the connection, until this is dropped.
+#[cfg(feature = "python")]
+struct Turn<'a> {
+    typer: MutexGuard<'a, EiType>,
+    connection: &'a PyEiType,
+}
+
+#[cfg(feature = "python")]
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut line = self.connection.line();
+        line.busy = false;
+        line.holding = !self.typer.held_modifiers.is_empty();
+        drop(line);
+        self.connection.line_moved.notify_all();
+    }
+}
+
+#[cfg(feature = "python")]
+impl PyEiType {
+    fn new(typer: EiType) -> Self {
+        Self {
+            typer: Mutex::new(typer),
+            line: Mutex::default(),
+            line_moved: Condvar::new(),
+        }
+    }
+
+    /// Never wait for the GIL while holding this lock: the thread that has the GIL
+    /// may be waiting for the lock.
+    fn line(&self) -> MutexGuard<'_, Line> {
+        self.line.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start_turn(&self, mut line: MutexGuard<'_, Line>) -> Turn<'_> {
+        line.busy = true;
+        drop(line);
+        Turn {
+            typer: self.typer.lock().unwrap_or_else(|e| e.into_inner()),
+            connection: self,
+        }
+    }
+
+    /// Get in line, and let other Python threads run until it's this one's turn. If a
+    /// modifier is held then, give its thread up to `patience` to release it.
+    fn wait_in_line(&self, py: Python<'_>, mut patience: Duration) -> Turn<'_> {
+        let me = std::thread::current().id();
+        self.line().waiting.push_back(me);
+        loop {
+            py.detach(|| {
+                let line = self
+                    .line_moved
+                    .wait_while(self.line(), |line| {
+                        line.busy || line.waiting.front() != Some(&me)
+                    })
+                    .unwrap_or_else(|e| e.into_inner());
+                let start = Instant::now();
+                let _ = self
+                    .line_moved
+                    .wait_timeout_while(line, patience, |line| line.holding);
+                patience = patience.saturating_sub(start.elapsed());
+            });
+            // Until this thread had the GIL again, another one may have used the
+            // connection.
+            let mut line = self.line();
+            if !line.busy && (!line.holding || patience.is_zero()) {
+                line.waiting.pop_front();
+                return self.start_turn(line);
+            }
+        }
+    }
+
+    /// Start a turn, now if possible. Raises an error if another thread is closing
+    /// the connection, or does so before it's this thread's turn.
+    ///
+    /// With `overtake`, or while a modifier is held, a free connection is taken even
+    /// if others are waiting. Such calls keep the GIL, so they can't shut the others
+    /// out for long.
+    fn turn(&self, py: Python<'_>, overtake: bool) -> PyResult<Turn<'_>> {
+        let closing = || {
+            pyo3::exceptions::PyRuntimeError::new_err("another thread is closing this connection")
+        };
+        let line = self.line();
+        if line.closing {
+            return Err(closing());
+        }
+        if !line.busy && (overtake || line.holding || line.waiting.is_empty()) {
+            return Ok(self.start_turn(line));
+        }
+        drop(line);
+        let turn = self.wait_in_line(py, HOLD_PATIENCE);
+        if turn.typer.closed {
+            return Err(closing());
+        }
+        Ok(turn)
+    }
+
+    /// Close the connection while other Python threads run. If one of them is
+    /// closing it already, wait until it has.
+    fn close_without_gil(&self, py: Python<'_>) {
+        let mut turn = self.wait_in_line(py, Duration::ZERO);
+        if !turn.typer.closed {
+            self.line().closing = true;
+            let typer = &mut *turn.typer;
+            py.detach(|| typer.close());
+            self.line().closing = false;
+        }
+    }
+}
+
+#[cfg(feature = "python")]
+fn to_py_error(e: EiTypeError) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(e.to_string())
+}
+
 #[cfg(feature = "python")]
 #[pymethods]
-impl EiType {
+impl PyEiType {
     /// Connect via the XDG RemoteDesktop portal (simple version)
+    ///
+    /// Other Python threads run meanwhile, also while the user is asked for permission.
     #[staticmethod]
     #[pyo3(signature = (config=None))]
-    fn py_connect_portal(config: Option<EiTypeConfig>) -> PyResult<Self> {
+    fn py_connect_portal(py: Python<'_>, config: Option<EiTypeConfig>) -> PyResult<Self> {
         let config = config.unwrap_or_default();
-        Self::connect_portal(config)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        py.detach(|| EiType::connect_portal(config))
+            .map(Self::new)
+            .map_err(to_py_error)
     }
 
     /// Connect via the XDG RemoteDesktop portal with token support
     #[staticmethod]
     #[pyo3(signature = (restore_token=None, config=None))]
     fn py_connect_portal_with_token(
+        py: Python<'_>,
         restore_token: Option<&str>,
         config: Option<EiTypeConfig>,
     ) -> PyResult<(Self, Option<String>)> {
         let config = config.unwrap_or_default();
-        Self::connect_portal_with_token(config, restore_token)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        py.detach(|| EiType::connect_portal_with_token(config, restore_token))
+            .map(|(typer, token)| (Self::new(typer), token))
+            .map_err(to_py_error)
     }
 
     /// Connect via a Unix socket
     #[staticmethod]
     #[pyo3(signature = (path, config=None))]
-    fn py_connect_socket(path: &str, config: Option<EiTypeConfig>) -> PyResult<Self> {
+    fn py_connect_socket(
+        py: Python<'_>,
+        path: &str,
+        config: Option<EiTypeConfig>,
+    ) -> PyResult<Self> {
         let config = config.unwrap_or_default();
-        Self::connect_socket(Path::new(path), config)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        py.detach(|| EiType::connect_socket(Path::new(path), config))
+            .map(Self::new)
+            .map_err(to_py_error)
     }
 
-    /// Type a string of text
-    #[pyo3(name = "type_text")]
-    fn py_type_text(slf: &Bound<'_, Self>, text: &str) -> PyResult<()> {
-        slf.try_borrow()
-            .map_err(|_| closing_error())?
-            .type_text(text)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    /// Type a string of text.
+    ///
+    /// Other Python threads run meanwhile, except while a modifier is held: another
+    /// thread's text must not get in before release_modifiers().
+    fn type_text(&self, py: Python<'_>, text: &str) -> PyResult<()> {
+        let turn = self.turn(py, false)?;
+        let typer = &*turn.typer;
+        if typer.held_modifiers.is_empty() {
+            py.detach(|| typer.type_text(text))
+        } else {
+            typer.type_text(text)
+        }
+        .map_err(to_py_error)
     }
 
     /// Press and release a special key
-    #[pyo3(name = "press_key")]
-    fn py_press_key(slf: &Bound<'_, Self>, key_name: &str) -> PyResult<()> {
-        slf.try_borrow()
-            .map_err(|_| closing_error())?
-            .press_key(key_name)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    fn press_key(&self, py: Python<'_>, key_name: &str) -> PyResult<()> {
+        let turn = self.turn(py, true)?;
+        turn.typer.press_key(key_name).map_err(to_py_error)
     }
 
     /// Hold a modifier key
-    #[pyo3(name = "hold_modifier")]
-    fn py_hold_modifier(slf: &Bound<'_, Self>, mod_name: &str) -> PyResult<()> {
-        slf.try_borrow_mut()
-            .map_err(|_| closing_error())?
-            .hold_modifier(mod_name)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    fn hold_modifier(&self, py: Python<'_>, mod_name: &str) -> PyResult<()> {
+        let mut turn = self.turn(py, true)?;
+        turn.typer.hold_modifier(mod_name).map_err(to_py_error)
     }
 
     /// Press and release a modifier key
-    #[pyo3(name = "press_modifier")]
-    fn py_press_modifier(slf: &Bound<'_, Self>, mod_name: &str) -> PyResult<()> {
-        slf.try_borrow()
-            .map_err(|_| closing_error())?
-            .press_modifier(mod_name)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    fn press_modifier(&self, py: Python<'_>, mod_name: &str) -> PyResult<()> {
+        let turn = self.turn(py, true)?;
+        turn.typer.press_modifier(mod_name).map_err(to_py_error)
     }
 
     /// Release all held modifiers
-    #[pyo3(name = "release_modifiers")]
-    fn py_release_modifiers(slf: &Bound<'_, Self>) -> PyResult<()> {
-        slf.try_borrow_mut()
-            .map_err(|_| closing_error())?
-            .release_modifiers()
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    fn release_modifiers(&self, py: Python<'_>) -> PyResult<()> {
+        let mut turn = self.turn(py, true)?;
+        turn.typer.release_modifiers().map_err(to_py_error)
     }
 
     /// Close the connection and release all resources.
@@ -1811,10 +1972,11 @@ impl EiType {
     /// of them also calls close(), that call returns once the connection is
     /// closed. The other methods raise a RuntimeError during the wait.
     ///
+    /// If another thread is typing, close() lets it finish its text first.
+    ///
     /// After calling close(), this instance should not be used anymore.
-    #[pyo3(name = "close")]
-    fn py_close(slf: &Bound<'_, Self>) -> PyResult<()> {
-        close_without_gil(slf)
+    fn close(&self, py: Python<'_>) {
+        self.close_without_gil(py);
     }
 
     /// Context manager entry - returns self for use with `with` statement.
@@ -1832,48 +1994,21 @@ impl EiType {
     /// ```
     #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
     fn __exit__(
-        slf: &Bound<'_, Self>,
+        &self,
+        py: Python<'_>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<bool> {
-        close_without_gil(slf)?;
-        Ok(false) // Don't suppress exceptions
+    ) -> bool {
+        self.close_without_gil(py);
+        false // Don't suppress exceptions
     }
-}
-
-/// Close the connection while other Python threads run. If one of them is closing
-/// it already, wait until it has.
-#[cfg(feature = "python")]
-fn close_without_gil(slf: &Bound<'_, EiType>) -> PyResult<()> {
-    let py = slf.py();
-    // Longer than close() takes, so this only ends the wait if something else
-    // keeps the connection borrowed.
-    let deadline = Instant::now() + CLOSE_TIMEOUT + Duration::from_secs(1);
-    loop {
-        match slf.try_borrow_mut() {
-            Ok(mut typer) => {
-                let typer = &mut *typer;
-                py.detach(|| typer.close());
-                return Ok(());
-            }
-            Err(e) if Instant::now() >= deadline => return Err(e.into()),
-            Err(_) => py.detach(|| std::thread::sleep(Duration::from_millis(5))),
-        }
-    }
-}
-
-/// The error for using a connection that another thread is closing. Only close()
-/// lets other threads run, so nothing else can keep it borrowed under the GIL.
-#[cfg(feature = "python")]
-fn closing_error() -> PyErr {
-    pyo3::exceptions::PyRuntimeError::new_err("another thread is closing this connection")
 }
 
 #[cfg(feature = "python")]
 #[pymodule]
 fn eitype(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<EiType>()?;
+    m.add_class::<PyEiType>()?;
     m.add_class::<EiTypeConfig>()?;
     Ok(())
 }

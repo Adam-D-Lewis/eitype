@@ -10,6 +10,8 @@ use reis::handshake::EisHandshaker;
 use reis::request::{Device, DeviceCapability, EisRequest, EisRequestConverter, Seat};
 use reis::PendingRequestResult;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use std::fs::File;
+use std::io::Write;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -110,7 +112,11 @@ fn readable(context: &eis::Context, timeout: Duration) -> bool {
 const ANSWER_DELAY: Duration = Duration::from_millis(300);
 
 /// Offer a keyboard to one client, and record what it does until it leaves.
+///
+/// Also writes every key to a file `keys` beside the socket, for a client in another
+/// process: one byte with its code when pressed, and with 128 more when released.
 fn serve(client: UnixStream, on_sync: OnSync, files: &Path) -> Vec<Seen> {
+    let mut keys = File::create(files.join("keys")).expect("create a file");
     let context = eis::Context::new(client).expect("create the server context");
     let mut handshaker = EisHandshaker::new(&context, 1);
     let mut session: Option<(EisRequestConverter, Seat)> = None;
@@ -192,6 +198,11 @@ fn serve(client: UnixStream, on_sync: OnSync, files: &Path) -> Vec<Seen> {
                 request => converter.handle_request(request).expect("valid request"),
             }
             while let Some(request) = converter.next_request() {
+                if let EisRequest::KeyboardKey(key) = &request {
+                    let released = key.state == KeyState::Released;
+                    let byte = key.key as u8 + if released { 128 } else { 0 };
+                    keys.write_all(&[byte]).expect("write a key");
+                }
                 match request {
                     EisRequest::Bind(_) => {
                         let device = seat.add_device(
@@ -354,6 +365,22 @@ fn close_gives_up_in_time_if_nothing_can_be_sent() {
     assert!(took < Duration::from_secs(6), "close() took {:?}", took);
 }
 
+/// Run a script from this folder in the Python that `EITYPE_TEST_PYTHON` names.
+fn run_python(script: &str, server: &FakeServer, args: &[&str]) {
+    let python = std::env::var("EITYPE_TEST_PYTHON").expect("EITYPE_TEST_PYTHON is not set");
+    let status = Command::new(python)
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join(script),
+        )
+        .arg(&server.socket)
+        .args(args)
+        .status()
+        .expect("run Python");
+    assert!(status.success(), "{} {:?}: {:?}", script, args, status);
+}
+
 /// Needs a Python with eitype installed, so it only runs on request:
 /// ```sh
 /// EITYPE_TEST_PYTHON=python cargo test --test close -- --ignored
@@ -361,20 +388,28 @@ fn close_gives_up_in_time_if_nothing_can_be_sent() {
 #[test]
 #[ignore = "needs EITYPE_TEST_PYTHON, a Python with eitype installed"]
 fn python_threads_run_while_close_waits() {
-    let python = std::env::var("EITYPE_TEST_PYTHON").expect("EITYPE_TEST_PYTHON is not set");
     for how in ["close", "with"] {
         let server = FakeServer::start(OnSync::AnswerWhenTold);
-        let status = Command::new(&python)
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/close_threads.py"
-            ))
-            .arg(&server.socket)
-            .arg(how)
-            .status()
-            .expect("run Python");
-        assert!(status.success(), "{}: {:?}", how, status);
+        run_python("close_threads.py", &server, &[how]);
         // One sync and nothing after the text, whatever the other thread tried.
         assert_eq!(server.finish(), waited_for_all_keys(), "{}", how);
     }
+}
+
+/// Runs on request, like the test above.
+#[test]
+#[ignore = "needs EITYPE_TEST_PYTHON, a Python with eitype installed"]
+fn python_threads_run_while_one_types() {
+    let server = FakeServer::start(OnSync::AnswerLate);
+    run_python("type_threads.py", &server, &[]);
+    // close() let the other threads finish: no key came after its sync.
+    let seen = server.finish();
+    assert!(
+        matches!(
+            seen[..],
+            [Seen::Keys(_), Seen::Sync, Seen::Answered, Seen::Disconnect]
+        ),
+        "{:?}",
+        seen
+    );
 }
