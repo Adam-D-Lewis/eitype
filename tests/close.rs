@@ -157,7 +157,7 @@ fn serve(client: UnixStream, on_sync: OnSync, files: &Path) -> Vec<Seen> {
                     let converter = EisRequestConverter::new(&context, response, 1);
                     let seat = converter
                         .handle()
-                        .add_seat(Some("seat"), &[DeviceCapability::Keyboard]);
+                        .add_seat(Some("seat"), DeviceCapability::Keyboard.into());
                     session = Some((converter, seat));
                 }
                 continue;
@@ -208,7 +208,7 @@ fn serve(client: UnixStream, on_sync: OnSync, files: &Path) -> Vec<Seen> {
                         let device = seat.add_device(
                             Some("keyboard"),
                             DeviceType::Virtual,
-                            &[DeviceCapability::Keyboard],
+                            DeviceCapability::Keyboard.into(),
                             |_| {},
                         );
                         device.resumed();

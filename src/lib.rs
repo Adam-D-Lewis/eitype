@@ -57,7 +57,7 @@ mod session;
 mod stream;
 
 use keystroke::{tap_with, Direct, Keystroke, Tap};
-use session::{DeviceState, LayoutSource, SetupEvents};
+use session::{report_device_ready, DeviceState, LayoutSource, SetupEvents};
 
 /// Global tokio runtime for portal connections.
 /// Using a single runtime avoids issues with zbus/DBus connection state
@@ -128,7 +128,7 @@ pub enum EiTypeError {
 /// keymap is used. `layout_index` picks among the layouts of whichever keymap is
 /// in use, including the server's.
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(feature = "python", pyclass)]
+#[cfg_attr(feature = "python", pyclass(from_py_object))]
 pub struct EiTypeConfig {
     /// XKB keyboard layout (e.g., "us", "de", "fr").
     /// Only used when the EI server provides no keymap.
@@ -879,7 +879,7 @@ fn get_timestamp() -> u64 {
 fn connect_via_portal(
     restore_token: Option<&str>,
 ) -> Result<(UnixStream, Option<String>), EiTypeError> {
-    use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
+    use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions};
     use ashpd::desktop::PersistMode;
 
     info!("Connecting via XDG RemoteDesktop portal...");
@@ -898,22 +898,23 @@ fn connect_via_portal(
         })?;
 
         let session = proxy
-            .create_session()
+            .create_session(Default::default())
             .await
             .map_err(|e| EiTypeError::Connection(format!("Failed to create session: {}", e)))?;
 
         proxy
             .select_devices(
                 &session,
-                DeviceType::Keyboard.into(),
-                restore_token,
-                PersistMode::ExplicitlyRevoked,
+                SelectDevicesOptions::default()
+                    .set_devices(DeviceType::KEYBOARD)
+                    .set_restore_token(restore_token)
+                    .set_persist_mode(PersistMode::ExplicitlyRevoked),
             )
             .await
             .map_err(|e| EiTypeError::Connection(format!("Failed to select devices: {}", e)))?;
 
         let response = proxy
-            .start(&session, None)
+            .start(&session, None, Default::default())
             .await
             .map_err(|e| EiTypeError::Connection(format!("Failed to start session: {}", e)))?
             .response()
@@ -927,7 +928,7 @@ fn connect_via_portal(
         }
 
         let fd = proxy
-            .connect_to_eis(&session)
+            .connect_to_eis(&session, Default::default())
             .await
             .map_err(|e| EiTypeError::Connection(format!("Failed to connect to EIS: {}", e)))?;
 
@@ -1225,7 +1226,7 @@ impl EiType {
             match event {
                 EiEvent::Disconnected(disconnected) => {
                     let reason = disconnected.reason;
-                    let explanation = &disconnected.explanation;
+                    let explanation = disconnected.explanation.as_deref().unwrap_or_default();
                     error!("Disconnected: {:?} - {}", reason, explanation);
                     return Err(EiTypeError::Connection(
                         "Disconnected from EI server".to_string(),
@@ -1235,7 +1236,7 @@ impl EiType {
                 EiEvent::SeatAdded(seat_added) => {
                     let seat = &seat_added.seat;
                     debug!("Seat added: {:?}", seat.name());
-                    seat.bind_capabilities(&[DeviceCapability::Keyboard]);
+                    seat.bind_capabilities(DeviceCapability::Keyboard.into());
                     connection
                         .flush()
                         .map_err(|e| EiTypeError::Connection(e.to_string()))?;
@@ -1244,6 +1245,10 @@ impl EiType {
                 EiEvent::DeviceAdded(device_added) => {
                     let device = &device_added.device;
                     debug!("Device added: {:?}", device.name());
+                    report_device_ready(device.device());
+                    connection
+                        .flush()
+                        .map_err(|e| EiTypeError::Connection(e.to_string()))?;
                 }
 
                 EiEvent::DeviceResumed(device_resumed) => {
@@ -1419,13 +1424,9 @@ impl EiType {
             match self.connection.flush() {
                 Ok(()) => return Ok(()),
                 Err(e) => {
-                    // Check if this is EAGAIN/EWOULDBLOCK (errno 11 on Linux)
-                    // Use raw_os_error() to avoid rustix version mismatch issues
-                    // (reis uses a different rustix version than our direct dependency)
-                    let raw_errno = e.raw_os_error();
-                    let is_would_block = raw_errno == 11; // EAGAIN == EWOULDBLOCK on Linux
-
-                    if !is_would_block {
+                    // EWOULDBLOCK (the same errno as EAGAIN on Linux) means
+                    // the socket buffer is full.
+                    if e != rustix::io::Errno::WOULDBLOCK {
                         // Not a recoverable error, fail immediately
                         return Err(EiTypeError::Typing(e.to_string()));
                     }
@@ -2012,7 +2013,9 @@ impl PyEiType {
 }
 
 #[cfg(feature = "python")]
-#[pymodule]
+// Free-threaded Python turns the GIL back on for this module. Between hold_modifier()
+// and release_modifiers(), it keeps out most texts from other threads.
+#[pymodule(gil_used = true)]
 fn eitype(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEiType>()?;
     m.add_class::<EiTypeConfig>()?;
@@ -2325,13 +2328,10 @@ mod tests {
     }
 
     #[test]
-    fn test_eagain_errno_value() {
-        // Document the expected errno for EAGAIN on Linux.
-        // flush_with_retry() checks raw_os_error() == 11 to detect
-        // when the socket buffer is full and we should retry.
-        assert_eq!(libc::EAGAIN, 11);
-        // On Linux, EWOULDBLOCK is the same as EAGAIN
-        assert_eq!(libc::EWOULDBLOCK, libc::EAGAIN);
+    fn test_would_block_is_eagain() {
+        // flush_with_retry() retries on EWOULDBLOCK, which also covers EAGAIN
+        // because Linux uses one errno for both.
+        assert_eq!(rustix::io::Errno::WOULDBLOCK, rustix::io::Errno::AGAIN);
     }
 
     /// Create a minimal two-layout XKB keymap where SPCE only defines one group.
