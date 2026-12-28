@@ -3,8 +3,9 @@
 //! The server is built on reis's server-side API and listens on a socket in a
 //! private temporary directory. The tests only ever connect to that socket, so
 //! they never reach the real compositor or the portal and never type into a
-//! real window. Every fake server reports the active layout group in a
-//! modifiers event, so eitype never falls back to asking the desktop for it.
+//! real window. The fake servers report the active layout group in a modifiers
+//! event, so eitype doesn't ask the desktop for it. One doesn't, and that test
+//! brings its own desktop to ask.
 //!
 //! The server enforces the emulation lifecycle. Key events must come after
 //! `start_emulating` and before `stop_emulating`, while the keyboard is
@@ -25,8 +26,10 @@ use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::fd::AsFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command as Process, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -45,6 +48,7 @@ const PROMPTLY: Duration = Duration::from_secs(2);
 const LONG_DELAY_MS: u64 = 2000;
 
 // evdev keycodes
+const KEY_W: u32 = 17;
 const KEY_Y: u32 = 21;
 const KEY_I: u32 = 23;
 const KEY_O: u32 = 24;
@@ -95,6 +99,12 @@ enum Command {
     Pause,
     Resume,
     RemoveKeyboard,
+    /// Add a keyboard in place of a removed one. Its keymap also has two layouts:
+    /// French (z is on the W key), which is active, and US.
+    AddKeyboard,
+    /// Remove the keyboard and add another one in the same write, as GNOME does
+    /// when the list of layouts changes.
+    ReplaceKeyboard,
     /// Add a second keyboard device, which the client doesn't use.
     AddDevice,
     Disconnect,
@@ -107,6 +117,8 @@ enum ReportGroup {
     AfterResume,
     /// Before resuming the keyboard.
     BeforeResume,
+    /// Never, like KDE.
+    Never,
 }
 
 /// How the fake server sets up its keyboard.
@@ -172,7 +184,11 @@ impl FakeEis {
         fs::create_dir(&dir).expect("create a private directory for the fake EIS socket");
         let socket = dir.join("eis");
         let listener = UnixListener::bind(&socket).expect("bind the fake EIS socket");
-        let keymap = Keymap::write(&dir);
+        let keyboard = KeyboardSetup {
+            keymap: Keymap::write(&dir.join("keymap"), "us,de"),
+            other_keymap: Keymap::write(&dir.join("other-keymap"), "fr,us"),
+            options,
+        };
 
         let (commands, command_rx) = mpsc::channel();
         let log = Arc::new(Mutex::new(ServerLog::default()));
@@ -180,7 +196,6 @@ impl FakeEis {
         thread::spawn(move || {
             let _finished = Finished(Arc::clone(&server_log));
             let (client, _) = listener.accept().expect("accept the client");
-            let keyboard = KeyboardSetup { keymap, options };
             serve(client, keyboard, command_rx, server_log);
         });
 
@@ -323,21 +338,21 @@ impl Drop for Finished {
     }
 }
 
-/// The two-layout keymap the fake keyboard advertises, in a file to pass by fd.
+/// A two-layout keymap for the fake keyboard to advertise, in a file to pass by fd.
 struct Keymap {
     file: File,
     size: u32,
 }
 
 impl Keymap {
-    fn write(dir: &Path) -> Self {
+    fn write(path: &Path, layouts: &str) -> Self {
         // Ignore XKB_DEFAULT_* so the keymap is the same everywhere.
         let context = xkb::Context::new(xkb::CONTEXT_NO_ENVIRONMENT_NAMES);
         let keymap = xkb::Keymap::new_from_names(
             &context,
             "",
             "",
-            "us,de",
+            layouts,
             "",
             None,
             xkb::KEYMAP_COMPILE_NO_FLAGS,
@@ -348,8 +363,7 @@ impl Keymap {
             .into_bytes();
         // Like Wayland compositors, include the terminating NUL in the size.
         text.push(0);
-        let path = dir.join("keymap");
-        fs::write(&path, &text).expect("write the keymap");
+        fs::write(path, &text).expect("write the keymap");
         Self {
             file: File::open(path).expect("open the keymap"),
             size: text.len() as u32,
@@ -360,6 +374,8 @@ impl Keymap {
 /// Everything the fake server needs to set up its keyboard.
 struct KeyboardSetup {
     keymap: Keymap,
+    /// For the keyboard that replaces the first one.
+    other_keymap: Keymap,
     options: ServerOptions,
 }
 
@@ -503,8 +519,8 @@ struct Session {
     seat: request::Seat,
     keyboard: Option<(request::Device, eis::Keyboard)>,
     /// The keyboard, if it is a version 3 device, until the client sends
-    /// ready for it: the server may not resume it before.
-    unready_keyboard: Option<(request::Device, eis::Keyboard)>,
+    /// ready for it: the server may not resume it before. The options say how.
+    unready_keyboard: Option<(request::Device, eis::Keyboard, ServerOptions)>,
     /// Version 3 devices the client hasn't sent ready for yet.
     awaiting_ready: Vec<request::Device>,
     lifecycle: Lifecycle,
@@ -545,7 +561,7 @@ impl Session {
                 EisRequest::Bind(bind) => {
                     let wants_keyboard = bind.capabilities.contains(DeviceCapability::Keyboard);
                     if wants_keyboard && self.keyboard.is_none() {
-                        self.add_keyboard(setup);
+                        self.add_keyboard(&setup.keymap, setup.options);
                     }
                 }
                 EisRequest::DeviceStartEmulating(start) => {
@@ -558,13 +574,13 @@ impl Session {
                     self.lifecycle.pending_keys.push((key.key, pressed));
                 }
                 EisRequest::Frame(frame) => self.frame(frame.last_serial),
-                EisRequest::Ready(ready) => self.ready(ready.device, setup.options),
+                EisRequest::Ready(ready) => self.ready(ready.device),
                 _ => {}
             }
         }
     }
 
-    fn ready(&mut self, device: request::Device, options: ServerOptions) {
+    fn ready(&mut self, device: request::Device) {
         let Some(index) = self.awaiting_ready.iter().position(|d| *d == device) else {
             self.violation(format!(
                 "the client sent ready for a version {} device that wasn't waiting for one",
@@ -574,9 +590,9 @@ impl Session {
         };
         self.awaiting_ready.remove(index);
         lock(&self.log).readies += 1;
-        if let Some((keyboard_device, keyboard)) = self
+        if let Some((keyboard_device, keyboard, options)) = self
             .unready_keyboard
-            .take_if(|(unready, _)| *unready == device)
+            .take_if(|(unready, ..)| *unready == device)
         {
             self.start_keyboard(keyboard_device, keyboard, options);
         }
@@ -674,21 +690,35 @@ impl Session {
         }
     }
 
-    fn add_keyboard(&mut self, setup: &KeyboardSetup) {
-        let device = self.add_device("fake keyboard", setup);
+    fn add_keyboard(&mut self, keymap: &Keymap, options: ServerOptions) {
+        let device = self.add_device("fake keyboard", keymap);
         let keyboard = device.interface::<eis::Keyboard>().unwrap();
         if self.awaiting_ready.contains(&device) {
             // Resumed once the client sends ready for it.
-            self.unready_keyboard = Some((device, keyboard));
+            self.unready_keyboard = Some((device, keyboard, options));
         } else {
-            self.start_keyboard(device, keyboard, setup.options);
+            self.start_keyboard(device, keyboard, options);
         }
     }
 
-    /// Add a keyboard device with the test keymap. The client owes a ready
-    /// for it if it is a version 3 device.
-    fn add_device(&mut self, name: &str, setup: &KeyboardSetup) -> request::Device {
-        let keymap = &setup.keymap;
+    /// Add a keyboard in place of the one that was removed.
+    fn add_other_keyboard(&mut self, setup: &KeyboardSetup) {
+        self.keyboard = None;
+        // The new device's own; only the sequence number keeps going up.
+        self.lifecycle = Lifecycle {
+            sequence: self.lifecycle.sequence,
+            ..Default::default()
+        };
+        let options = ServerOptions {
+            layout_group: 0,
+            ..setup.options
+        };
+        self.add_keyboard(&setup.other_keymap, options);
+    }
+
+    /// Add a keyboard device. The client owes a ready for it if it is a version 3
+    /// device.
+    fn add_device(&mut self, name: &str, keymap: &Keymap) -> request::Device {
         let device = self.seat.add_device(
             Some(name),
             DeviceType::Virtual,
@@ -725,6 +755,7 @@ impl Session {
                 self.lifecycle.resume(&self.connection, &device);
                 report_group();
             }
+            ReportGroup::Never => self.lifecycle.resume(&self.connection, &device),
         }
         // Each of these is flushed together with the resume, so the client
         // reads them along with it.
@@ -750,8 +781,13 @@ impl Session {
             Command::Pause => self.lifecycle.pause(&self.connection, &device),
             Command::Resume => self.lifecycle.resume(&self.connection, &device),
             Command::RemoveKeyboard => device.remove(),
+            Command::AddKeyboard => self.add_other_keyboard(setup),
+            Command::ReplaceKeyboard => {
+                device.remove();
+                self.add_other_keyboard(setup);
+            }
             Command::AddDevice => {
-                self.add_device("second keyboard", setup);
+                self.add_device("second keyboard", &setup.keymap);
             }
             Command::Disconnect => {
                 self.connection.disconnected(
@@ -1277,4 +1313,235 @@ fn a_device_added_while_streaming_gets_ready() {
     server.wait_until("a ready for the second device", |seen| seen.readies == 2);
     drop(input);
     finish(&done).1.unwrap();
+}
+
+/// Type `text` as `EiType::execute_action_serviced` does.
+fn type_serviced(typer: &mut EiType, text: &str) {
+    typer
+        .execute_action_serviced(&Action::Type(text.to_string()))
+        .unwrap();
+}
+
+#[test]
+fn an_open_connection_follows_a_layout_switch() {
+    let server = FakeEis::start(0);
+    let mut typer = server.connect(EiTypeConfig::default());
+    type_serviced(&mut typer, "z");
+    // Nothing looks at the server between two texts.
+    server.run(Command::LayoutGroup(1));
+    type_serviced(&mut typer, "z");
+    assert_eq!(server.keys_after(4), taps(&[KEY_Z, KEY_Y]));
+}
+
+#[test]
+fn an_open_connection_moves_to_a_new_keyboard() {
+    // A version 3 keyboard is resumed once the client has sent ready for it, a
+    // version 2 one in the same write that adds it.
+    for device_version in [2, 3] {
+        // The old keymap's second layout is active, the new one's first. So this
+        // also checks that the old index isn't kept.
+        let server = FakeEis::start_with(ServerOptions {
+            layout_group: 1,
+            device_version,
+            ..Default::default()
+        });
+        let mut typer = server.connect(EiTypeConfig::default());
+        type_serviced(&mut typer, "z");
+        server.keys_after(2); // The server drops what it reads after the removal.
+        server.run(Command::ReplaceKeyboard);
+        type_serviced(&mut typer, "z");
+        assert_eq!(server.keys_after(4), taps(&[KEY_Y, KEY_W]));
+        assert_eq!(server.seen().starts_at, [0, 2]);
+
+        // The new keyboard's layout is followed too.
+        server.run(Command::LayoutGroup(1));
+        type_serviced(&mut typer, "z");
+        assert_eq!(server.keys_after(6), taps(&[KEY_Y, KEY_W, KEY_Z]));
+    }
+}
+
+#[test]
+fn an_explicit_layout_index_also_goes_for_a_new_keyboard() {
+    let server = FakeEis::start(0);
+    let mut typer = server.connect(explicit_layout(1));
+    type_serviced(&mut typer, "z");
+    server.keys_after(2);
+    server.run(Command::ReplaceKeyboard);
+    type_serviced(&mut typer, "z");
+    // Index 1 is German in the first keymap, US in the second.
+    assert_eq!(server.keys_after(4), taps(&[KEY_Y, KEY_Z]));
+}
+
+#[test]
+fn a_stream_moves_to_a_new_keyboard() {
+    let server = FakeEis::start(0);
+    let (mut input, done) = stream_in_background(server.connect(EiTypeConfig::default()));
+    input.write_all(b"z").unwrap();
+    server.keys_after(2);
+    server.send(Command::ReplaceKeyboard);
+    server.sync();
+    input.write_all(b"z").unwrap();
+    drop(input);
+    finish(&done).1.unwrap();
+    assert_eq!(server.keys_after(4), taps(&[KEY_Z, KEY_W]));
+}
+
+#[test]
+fn waits_a_moment_for_a_new_keyboard() {
+    let server = FakeEis::start(0);
+    let mut typer = server.connect(EiTypeConfig::default());
+    server.run(Command::RemoveKeyboard);
+    let typed = in_background(move || {
+        type_serviced(&mut typer, "z");
+        typer
+    });
+    server.sync(); // The client has handled the removal.
+    server.send(Command::AddKeyboard);
+    wait_for(&typed, PROMPTLY, "the text to be typed");
+    assert_eq!(server.keys_after(2), taps(&[KEY_W]));
+}
+
+/// GNOME never releases a key that is down when it replaces the keyboard, and
+/// ignores that key from then on. So typing must stop with an error.
+#[test]
+fn replacing_the_keyboard_during_a_text_is_an_error() {
+    let server = FakeEis::start(0);
+    let (mut input, done) = stream_in_background(server.connect(with_delay(LONG_DELAY_MS)));
+    input.write_all(b"zz").unwrap();
+    server.keys_after(1); // The first 'z' is down; its release follows the delay
+    server.send(Command::ReplaceKeyboard);
+    let (mut typer, result) = finish_within(&done, PROMPTLY);
+    let message = connection_error(result);
+    assert!(message.contains("removed the keyboard"), "{}", message);
+
+    // It stays an error, as that key would still be missing.
+    let later = typer.execute_action_serviced(&Action::Type("z".to_string()));
+    connection_error(later);
+    assert_eq!(server.seen().keys, [(KEY_Z, true)]);
+    drop(input);
+}
+
+#[test]
+fn replacing_the_keyboard_while_a_modifier_is_held_is_an_error() {
+    let server = FakeEis::start(0);
+    let mut typer = server.connect(EiTypeConfig::default());
+    typer.hold_modifier("ctrl").unwrap();
+    server.keys_after(1);
+    server.run(Command::ReplaceKeyboard);
+    for _ in 0..2 {
+        connection_error(typer.execute_action_serviced(&Action::Key("return".to_string())));
+        typer.release_modifiers().unwrap();
+    }
+    assert_eq!(server.seen().keys, [(KEY_LEFTCTRL, true)]);
+}
+
+/// An `eitype -` that has to ask the desktop for the active layout, as on KDE.
+struct AskingEitype {
+    /// Declared first, so that eitype has gone when the server is dropped.
+    process: Child,
+    input: Option<ChildStdin>,
+    server: FakeEis,
+}
+
+impl AskingEitype {
+    /// Start it with US as the active layout.
+    fn start(args: &[&str]) -> Self {
+        let server = FakeEis::start_with(ServerOptions {
+            report: ReportGroup::Never,
+            ..Default::default()
+        });
+        // Stands in for the program that asks KDE.
+        let program = server.dir.join("qdbus6");
+        let script = "#!/bin/sh\nread answer < \"${0%/*}/answer\"\n\
+            [ $answer = never ] && exec /bin/sleep 30\necho $answer\n";
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        desktop_answers(&server, "0");
+        let mut process = Process::new(env!("CARGO_BIN_EXE_eitype"))
+            .arg("--socket")
+            .arg(&server.socket)
+            .args(args)
+            .arg("-")
+            .env("XDG_CURRENT_DESKTOP", "KDE")
+            .env("PATH", &server.dir)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("run eitype");
+        let input = process.stdin.take();
+        Self {
+            process,
+            input,
+            server,
+        }
+    }
+
+    fn type_text(&mut self, text: &str) {
+        let input = self.input.as_mut().unwrap();
+        input.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// End its input and wait until it is done. Returns the keys it has typed.
+    fn finish(mut self) -> Vec<(u32, bool)> {
+        self.input = None;
+        assert!(self.process.wait().unwrap().success());
+        self.server
+            .wait_until("eitype to disconnect", |seen| seen.finished);
+        let keys = self.server.seen().keys.clone();
+        keys
+    }
+}
+
+/// Set what the desktop answers from now on: the index of the active layout, or
+/// "never".
+fn desktop_answers(server: &FakeEis, answer: &str) {
+    // Replaced in one step, so that the script never reads an empty file.
+    let new = server.dir.join("new-answer");
+    fs::write(&new, format!("{}\n", answer)).unwrap();
+    fs::rename(new, server.dir.join("answer")).unwrap();
+}
+
+#[test]
+fn asks_the_desktop_for_each_piece_of_input() {
+    let mut eitype = AskingEitype::start(&[]);
+    // Each comes right after the one before, so an answer isn't kept for the next.
+    for (answer, text, count) in [("0", "z", 2), ("1", "z", 4), ("0", "z", 6)] {
+        desktop_answers(&eitype.server, answer);
+        eitype.type_text(text);
+        eitype.server.keys_after(count);
+    }
+    assert_eq!(eitype.finish(), taps(&[KEY_Z, KEY_Y, KEY_Z]));
+}
+
+#[test]
+fn asks_the_desktop_again_during_a_long_text() {
+    let mut eitype = AskingEitype::start(&["--delay", "20"]);
+    // One piece of input, which takes 2 seconds to type.
+    eitype.type_text(&"z".repeat(50));
+    eitype.server.keys_after(4);
+    desktop_answers(&eitype.server, "1");
+    let keys = eitype.finish();
+    let before = keys.iter().take_while(|(key, _)| *key == KEY_Z).count() / 2;
+    assert!((2..50).contains(&before), "typed {} letters on US", before);
+    let expected = [vec![KEY_Z; before], vec![KEY_Y; 50 - before]].concat();
+    assert_eq!(keys, taps(&expected));
+}
+
+#[test]
+fn a_desktop_that_never_answers_does_not_stop_typing() {
+    let mut eitype = AskingEitype::start(&[]);
+    desktop_answers(&eitype.server, "1");
+    eitype.type_text("z");
+    eitype.server.keys_after(2);
+    desktop_answers(&eitype.server, "never");
+    let start = Instant::now();
+    eitype.type_text("zz");
+    // The last known layout is used.
+    assert_eq!(eitype.finish(), taps(&[KEY_Y, KEY_Y, KEY_Y]));
+    // The program that asks takes 30 seconds; the time limit is one.
+    let took = start.elapsed();
+    assert!(
+        (Duration::from_millis(900)..TIMEOUT).contains(&took),
+        "took {:?}",
+        took
+    );
 }
