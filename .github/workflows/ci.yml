@@ -73,3 +73,16 @@ jobs:
         run: |
           pip install target/wheels/*.whl
           python -c "import eitype; print(dir(eitype))"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # The wheel was built in a container as root, so use another target folder
+      - name: Test Python threads
+        timeout-minutes: 10
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+          EITYPE_TEST_PYTHON: python
+        run: |
+          sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+          cargo test --test close -- --ignored
