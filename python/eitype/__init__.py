@@ -119,6 +119,13 @@ class EiType:
         >>> typer.type_text("Hello!")
         >>> typer.close()  # Important: call close() before reconnecting
 
+    Keeping a connection open:
+        Each text is typed for the keyboard layout that is active at that moment,
+        also if the user has switched since connecting. The methods that type raise
+        a ``RuntimeError`` if the keyboard is paused and doesn't resume within 3
+        seconds, or if the connection doesn't work any more. After the latter, close
+        it and connect again. The README has the details.
+
     Thread safety:
         An ``EiType`` instance may be used from a different thread than the one
         that created it (e.g. a worker in a ``ThreadPoolExecutor``). If several

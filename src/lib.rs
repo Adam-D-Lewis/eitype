@@ -35,9 +35,13 @@ use log::{debug, error, info, trace, warn};
 use reis::ei::{self, keyboard::KeyState};
 use reis::event::{DeviceCapability, EiEvent};
 use reis::PendingRequestResult;
+use rustix::event::{PollFd, PollFlags};
 use std::collections::HashMap;
+use std::io::{self, Read};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 #[cfg(feature = "python")]
@@ -57,7 +61,9 @@ mod session;
 mod stream;
 
 use keystroke::{tap_with, Direct, Keystroke, Tap};
-use session::{report_device_ready, DeviceState, LayoutSource, SetupEvents};
+use session::{
+    poll_until, report_device_ready, AddedDevice, DeviceState, LayoutSource, SetupEvents,
+};
 
 /// Global tokio runtime for portal connections.
 /// Using a single runtime avoids issues with zbus/DBus connection state
@@ -576,6 +582,60 @@ const LAYOUT_GROUP_WAIT: Duration = Duration::from_millis(100);
 /// The public connect functions' docs and the README state this value.
 const CONNECT_RESUME_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long to wait for a program that asks the desktop for the active layout.
+const LAYOUT_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Like [`Command::output`](std::process::Command::output), but give up after
+/// [`LAYOUT_QUERY_TIMEOUT`], so that a desktop that hangs doesn't hold up typing.
+fn output_in_time(command: &mut std::process::Command) -> io::Result<std::process::Output> {
+    let deadline = Instant::now() + LAYOUT_QUERY_TIMEOUT;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut finish = || {
+        let stdout = read_in_time(child.stdout.take().expect("piped"), deadline)?;
+        let stderr = read_in_time(child.stderr.take().expect("piped"), deadline)?;
+        // It normally ends right after closing them.
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    };
+    let result = finish();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+/// Read until the other end is closed, or fail at `deadline`.
+fn read_in_time(mut pipe: impl Read + AsFd, deadline: Instant) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        let _ = poll_until(&mut [PollFd::new(&pipe, PollFlags::IN)], Some(deadline));
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match pipe.read(&mut buffer)? {
+            0 => return Ok(data),
+            count => data.extend_from_slice(&buffer[..count]),
+        }
+    }
+}
+
 /// Detect the active keyboard layout index using compositor-specific methods.
 /// Dispatches based on `$XDG_CURRENT_DESKTOP` and `$SWAYSOCK` environment variables.
 fn detect_active_layout_index() -> Option<u32> {
@@ -621,9 +681,11 @@ fn detect_active_layout_index() -> Option<u32> {
 fn detect_gnome_layout_index() -> Option<u32> {
     use std::process::Command;
 
-    let mru_output = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.input-sources", "mru-sources"])
-        .output();
+    let mru_output = output_in_time(Command::new("gsettings").args([
+        "get",
+        "org.gnome.desktop.input-sources",
+        "mru-sources",
+    ]));
 
     let mru_output = match mru_output {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
@@ -646,9 +708,11 @@ fn detect_gnome_layout_index() -> Option<u32> {
         return Some(0);
     }
 
-    let sources_output = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.input-sources", "sources"])
-        .output();
+    let sources_output = output_in_time(Command::new("gsettings").args([
+        "get",
+        "org.gnome.desktop.input-sources",
+        "sources",
+    ]));
 
     let sources_output = match sources_output {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
@@ -738,14 +802,17 @@ fn detect_kde_layout_index() -> Option<u32> {
 
     // Try qdbus6 first (Plasma 6 / Qt6), then qdbus (Plasma 5 / Qt5)
     for cmd in &["qdbus6", "qdbus"] {
-        let output = Command::new(cmd)
-            .args([
-                "org.kde.keyboard",
-                "/Layouts",
-                "org.kde.KeyboardLayouts.getLayout",
-            ])
-            .output();
+        let output = output_in_time(Command::new(cmd).args([
+            "org.kde.keyboard",
+            "/Layouts",
+            "org.kde.KeyboardLayouts.getLayout",
+        ]));
 
+        // The other programs would wait for the same answer.
+        if matches!(&output, Err(e) if e.kind() == io::ErrorKind::TimedOut) {
+            warn!("KDE didn't say which layout is active");
+            return None;
+        }
         if let Ok(o) = output {
             if o.status.success() {
                 let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
@@ -758,15 +825,13 @@ fn detect_kde_layout_index() -> Option<u32> {
     }
 
     // Fall back to dbus-send (no Qt dependency)
-    let output = Command::new("dbus-send")
-        .args([
-            "--session",
-            "--print-reply",
-            "--dest=org.kde.keyboard",
-            "/Layouts",
-            "org.kde.KeyboardLayouts.getLayout",
-        ])
-        .output();
+    let output = output_in_time(Command::new("dbus-send").args([
+        "--session",
+        "--print-reply",
+        "--dest=org.kde.keyboard",
+        "/Layouts",
+        "org.kde.KeyboardLayouts.getLayout",
+    ]));
 
     match output {
         Ok(o) if o.status.success() => {
@@ -802,9 +867,7 @@ fn detect_kde_layout_index() -> Option<u32> {
 fn detect_sway_layout_index() -> Option<u32> {
     use std::process::Command;
 
-    let output = Command::new("swaymsg")
-        .args(["-t", "get_inputs", "--raw"])
-        .output();
+    let output = output_in_time(Command::new("swaymsg").args(["-t", "get_inputs", "--raw"]));
 
     let output = match output {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
@@ -1115,8 +1178,18 @@ pub struct EiType {
     /// The EI socket, read after setup to keep up with server events (see the
     /// `session` module), and when closing to wait for the server.
     context: ei::Context,
-    device: reis::event::Device,
+    device: ei::Device,
     keyboard: ei::Keyboard,
+    /// Devices the server added after connecting. One of them takes over if the
+    /// server removes `device`, unless `removed_in_use`.
+    added_devices: Vec<AddedDevice>,
+    /// When `device` was found to be removed, until another one takes over.
+    removed_at: Option<Instant>,
+    /// Whether a `Serviced` has sent keys and isn't finished yet.
+    typing: bool,
+    /// Whether the server removed `device` while keys were being sent or held.
+    removed_in_use: bool,
+    config: EiTypeConfig,
     /// xkb keymap + state, behind a lock so `EiType` can be `Send + Sync`
     /// despite xkbcommon's non-atomic refcounting. See [`KeymapState`].
     keymap: Mutex<KeymapState>,
@@ -1132,6 +1205,8 @@ pub struct EiType {
     layout_index: u32,
     /// Where `layout_index` came from, and so whether server events may change it.
     layout_source: LayoutSource,
+    /// Until when the desktop's last answer about the active layout is used.
+    desktop_answer_until: Option<Instant>,
     /// Whether the keyboard device currently accepts events.
     device_state: DeviceState,
     /// Track whether close() has been called to avoid double-close
@@ -1300,48 +1375,43 @@ impl EiType {
                 info!("Auto-detected active layout group: {}", group);
                 (group, LayoutSource::Server)
             }
-            (None, None) => (0, LayoutSource::Default),
+            (None, None) => (0, LayoutSource::Unknown),
         };
 
         let mut eitype = Self {
             connection,
             context,
-            device,
+            device: device.device().clone(),
             keyboard,
+            added_devices: Vec::new(),
+            removed_at: None,
+            typing: false,
+            removed_in_use: false,
             keymap: Mutex::new(KeymapState::default()),
             key_to_keycode: build_key_to_keycode_map(),
             keymap_mod_keycodes: HashMap::new(),
             delay: Duration::from_millis(config.delay_ms),
+            config,
             held_modifiers: Vec::new(),
             sequence: 1,
             serial,
             layout_index,
             layout_source,
+            desktop_answer_until: None,
             device_state: DeviceState::Resumed,
             closed: false,
         };
+
+        // Before handling more events, as they may bring another keyboard with
+        // its own keymap.
+        eitype.setup_keymap(device.keymap())?;
 
         // Setup stopped at the keyboard's resume, but the same read may have
         // brought more (a ping, the layout group, a pause): handle it now, as the
         // socket won't show it as readable again.
         eitype.dispatch_events()?;
 
-        // Unless it already has, the server should report the active layout group
-        // in a modifiers event right after resuming the device; if it doesn't,
-        // ask the desktop.
-        if eitype.layout_source == LayoutSource::Default
-            && !eitype.wait_for_server_layout_group(LAYOUT_GROUP_WAIT)?
-        {
-            info!("No layout group from EI protocol, trying compositor-specific detection");
-            if let Some(index) = detect_active_layout_index() {
-                eitype.layout_index = index;
-                eitype.layout_source = LayoutSource::Desktop;
-            }
-        }
-        info!("Using layout index: {}", eitype.layout_index);
-
-        // Setup keymap
-        eitype.setup_keymap(&config)?;
+        eitype.find_layout_group()?;
 
         // Start emulating, once the keyboard resumes if the server paused it again
         if !eitype.wait_until_ready(Some(Instant::now() + CONNECT_RESUME_TIMEOUT))? {
@@ -1368,19 +1438,22 @@ impl EiType {
     }
 
     /// Load the keymap used to turn characters into keycodes: the EI server's
-    /// keymap if it provided one, else one built from `config`, else the system
+    /// keymap if it provided one, else one built from the config, else the system
     /// default (see `choose_keymap_source`).
-    fn setup_keymap(&mut self, config: &EiTypeConfig) -> Result<(), EiTypeError> {
+    fn setup_keymap(
+        &mut self,
+        server_keymap: Option<&reis::event::Keymap>,
+    ) -> Result<(), EiTypeError> {
         let xkb_context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
 
-        let (source, warning) = choose_keymap_source(self.device.keymap(), config);
+        let (source, warning) = choose_keymap_source(server_keymap, &self.config);
         if let Some(warning) = warning {
             warn!("{}", warning);
         }
 
         let keymap = match source {
             KeymapSource::Server(keymap_info) => compile_server_keymap(&xkb_context, keymap_info)?,
-            KeymapSource::Config => compile_config_keymap(&xkb_context, config)?,
+            KeymapSource::Config => compile_config_keymap(&xkb_context, &self.config)?,
             KeymapSource::SystemDefault => compile_default_keymap(&xkb_context)?,
         };
 
@@ -1390,9 +1463,7 @@ impl EiType {
     }
 
     fn start_emulating(&mut self) -> Result<(), EiTypeError> {
-        self.device
-            .device()
-            .start_emulating(self.serial, self.sequence);
+        self.device.start_emulating(self.serial, self.sequence);
         self.sequence += 1;
         self.flush_with_retry()?;
         if self.device_state == DeviceState::Resumed {
@@ -1403,7 +1474,7 @@ impl EiType {
 
     fn send_frame(&self) -> Result<(), EiTypeError> {
         let timestamp = get_timestamp();
-        self.device.device().frame(self.serial, timestamp);
+        self.device.frame(self.serial, timestamp);
         self.flush_with_retry()
     }
 
@@ -1516,6 +1587,10 @@ impl EiType {
     }
 
     /// Type a string of text
+    ///
+    /// This doesn't notice if the keyboard layout has changed since connecting, and
+    /// then types the wrong characters or nothing. On a connection that stays open,
+    /// use [`execute_action_serviced`](Self::execute_action_serviced) instead.
     pub fn type_text(&self, text: &str) -> Result<(), EiTypeError> {
         debug!("Typing text: {:?}", text);
         for ch in text.chars() {
@@ -1695,9 +1770,9 @@ impl EiType {
             for keycode in held.into_iter().rev() {
                 debug!("Releasing held modifier keycode {}", keycode);
                 self.keyboard.key(keycode, KeyState::Released);
-                self.device.device().frame(self.serial, get_timestamp());
+                self.device.frame(self.serial, get_timestamp());
             }
-            self.device.device().stop_emulating(self.serial);
+            self.device.stop_emulating(self.serial);
         }
 
         // Wait for the server to catch up: GNOME drops the keys it hasn't
@@ -1736,6 +1811,11 @@ impl Drop for EiType {
 /// limit only matters if release_modifiers() never comes.
 #[cfg(feature = "python")]
 const HOLD_PATIENCE: Duration = Duration::from_secs(2);
+
+/// How long a call waits while the server has the keyboard paused, before it raises
+/// an error. The docs in python/eitype and the README state this value.
+#[cfg(feature = "python")]
+const PAUSE_PATIENCE: Duration = Duration::from_secs(3);
 
 /// A connection to an EI server, for typing text and pressing keys.
 ///
@@ -1866,6 +1946,22 @@ impl PyEiType {
         Ok(turn)
     }
 
+    /// Type, press a key or hold a modifier, without letting other Python threads run
+    /// in between. They only do while this waits for a paused keyboard or asks the
+    /// desktop for the active layout, which can both take long.
+    fn run_with_gil(py: Python<'_>, typer: &mut EiType, action: &Action) -> PyResult<()> {
+        if !typer.is_ready().map_err(to_py_error)? {
+            py.detach(|| typer.wait_for_keyboard(Some(PAUSE_PATIENCE)))
+                .map_err(to_py_error)?;
+        }
+        if matches!(action, Action::Type(_)) && typer.should_ask_desktop() {
+            py.detach(|| typer.refresh_desktop_layout_group());
+        }
+        typer
+            .run_serviced(action, Some(PAUSE_PATIENCE))
+            .map_err(to_py_error)
+    }
+
     /// Close the connection while other Python threads run. If one of them is
     /// closing it already, wait until it has.
     fn close_without_gil(&self, py: Python<'_>) {
@@ -1932,32 +2028,36 @@ impl PyEiType {
     /// Other Python threads run meanwhile, except while a modifier is held: another
     /// thread's text must not get in before release_modifiers().
     fn type_text(&self, py: Python<'_>, text: &str) -> PyResult<()> {
-        let turn = self.turn(py, false)?;
-        let typer = &*turn.typer;
+        let mut turn = self.turn(py, false)?;
+        let typer = &mut *turn.typer;
+        typer.forget_desktop_answer();
         if typer.held_modifiers.is_empty() {
-            py.detach(|| typer.type_text(text))
+            let action = Action::Type(text.to_string());
+            py.detach(|| typer.run_serviced(&action, Some(PAUSE_PATIENCE)))
+                .map_err(to_py_error)
         } else {
-            typer.type_text(text)
+            // One at a time, as the keyboard can also be paused in between.
+            text.chars()
+                .try_for_each(|ch| Self::run_with_gil(py, typer, &Action::Type(ch.to_string())))
         }
-        .map_err(to_py_error)
     }
 
     /// Press and release a special key
     fn press_key(&self, py: Python<'_>, key_name: &str) -> PyResult<()> {
-        let turn = self.turn(py, true)?;
-        turn.typer.press_key(key_name).map_err(to_py_error)
+        let action = Action::Key(key_name.to_string());
+        Self::run_with_gil(py, &mut self.turn(py, true)?.typer, &action)
     }
 
     /// Hold a modifier key
     fn hold_modifier(&self, py: Python<'_>, mod_name: &str) -> PyResult<()> {
-        let mut turn = self.turn(py, true)?;
-        turn.typer.hold_modifier(mod_name).map_err(to_py_error)
+        let action = Action::ModifierHold(mod_name.to_string());
+        Self::run_with_gil(py, &mut self.turn(py, true)?.typer, &action)
     }
 
     /// Press and release a modifier key
     fn press_modifier(&self, py: Python<'_>, mod_name: &str) -> PyResult<()> {
-        let turn = self.turn(py, true)?;
-        turn.typer.press_modifier(mod_name).map_err(to_py_error)
+        let action = Action::ModifierPress(mod_name.to_string());
+        Self::run_with_gil(py, &mut self.turn(py, true)?.typer, &action)
     }
 
     /// Release all held modifiers
@@ -2029,6 +2129,23 @@ fn eitype(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_the_desktop_has_a_time_limit() {
+        let sh = |script| output_in_time(std::process::Command::new("sh").args(["-c", script]));
+        let answered = sh("echo 1; echo problem >&2; exit 3").unwrap();
+        assert_eq!(answered.stdout, b"1\n");
+        assert_eq!(answered.stderr, b"problem\n");
+        assert_eq!(answered.status.code(), Some(3));
+
+        // One that hangs, and one that also closes its output first.
+        for script in ["exec sleep 30", "exec sleep 30 >&- 2>&-"] {
+            let start = Instant::now();
+            let error = sh(script).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(start.elapsed() < Duration::from_secs(10));
+        }
+    }
 
     #[test]
     fn test_build_key_to_keycode_map_modifiers() {

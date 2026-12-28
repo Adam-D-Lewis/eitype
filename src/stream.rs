@@ -28,9 +28,11 @@ impl EiType {
     /// between key events), this keeps handling events from the EI server: it
     /// answers pings, follows keyboard layout switches (unless `layout_index`
     /// was set explicitly), and sends nothing while the server has the keyboard
-    /// paused, carrying on once it resumes. If the server removes the keyboard
-    /// or ends the session, this returns [`EiTypeError::Connection`] straight
-    /// away, even with no input pending; it doesn't reconnect.
+    /// paused, carrying on once it resumes. If the server replaces the keyboard
+    /// while this waits for input, this goes on with the new one. If it does so while
+    /// typing or while a modifier is held, removes the keyboard, or ends the session,
+    /// this returns [`EiTypeError::Connection`], even with no input pending; it
+    /// doesn't reconnect.
     ///
     /// If the input ends while the keyboard is paused, this returns without
     /// waiting for it to resume. Run anything that follows with
@@ -84,8 +86,8 @@ impl StreamSink for SessionSink<'_> {
     }
 
     fn type_text(&mut self, text: &str) -> Result<(), EiTypeError> {
-        self.typer.refresh_desktop_layout_group();
-        let mut keys = Serviced(&mut *self.typer);
+        self.typer.forget_desktop_answer();
+        let mut keys = Serviced::new(&mut *self.typer, None);
         for ch in text.chars() {
             tap_with(&mut keys, Tap::Char(ch))?;
             self.typed += 1;
@@ -95,7 +97,7 @@ impl StreamSink for SessionSink<'_> {
 
     fn finish(&mut self) -> Result<(), EiTypeError> {
         // A removal or disconnect that arrived with the end of the input.
-        self.typer.dispatch_events()
+        self.typer.check_keyboard()
     }
 }
 

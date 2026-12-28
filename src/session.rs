@@ -5,12 +5,14 @@
 //! not `Send`, so keeping it would stop `EiType` from being `Send + Sync`), and
 //! later messages are handled directly by [`EiType::dispatch_events`]. That
 //! answers pings, tracks the serial to send back, follows the active layout
-//! group, notices when the keyboard is paused or resumed, and turns the
-//! keyboard's removal or a disconnect into an error.
+//! group, notices when the keyboard is paused or resumed, moves to the new
+//! keyboard if the server replaces it between two texts, and turns its removal
+//! or a disconnect into an error.
 //!
 //! Connecting handles everything that arrived during setup. After that, only
-//! streamed input ([`EiType::type_stream`]) handles events; the other typing
-//! methods send their events without looking at the server.
+//! streamed input ([`EiType::type_stream`]), [`EiType::execute_action_serviced`]
+//! and the Python bindings handle events; the other typing methods send their
+//! events without looking at the server.
 //!
 //! reis reads all the socket has into its own buffer, and the socket doesn't
 //! show as readable for messages waiting there, so every wait on the socket
@@ -20,13 +22,21 @@ use crate::keystroke::{tap_with, KeySender, Keystroke, Tap};
 use crate::{Action, EiType, EiTypeError};
 use log::{debug, info, trace, warn};
 use reis::ei::{self, handshake::ContextType, keyboard::KeyState};
-use reis::event::{EiEvent, EiEventConverter};
+use reis::event::{EiEvent, EiEventConverter, Keymap};
 use reis::PendingRequestResult;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::time::{Duration, Instant};
+
+/// How long to wait for another keyboard after the server removed the one in use.
+/// GNOME replaces it when the list of layouts changes, and announces both at once.
+const REPLACEMENT_WAIT: Duration = Duration::from_secs(1);
+
+/// How long the desktop's answer about the active layout is used within a text
+/// before asking again. Asking runs another program, which takes a few milliseconds.
+const LAYOUT_ANSWER_AGE: Duration = Duration::from_millis(100);
 
 /// Where `EiType::layout_index` comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,11 +45,13 @@ pub(crate) enum LayoutSource {
     Explicit,
     /// Reported by the server in a modifiers event; later reports are followed.
     Server,
-    /// The server reported nothing at connect time, so the desktop was asked.
-    /// Streamed input asks again before each chunk until the server reports one.
+    /// The server reported nothing at first, so the desktop was asked. Every text
+    /// asks it again, and long ones repeatedly, until the server reports one.
     Desktop,
     /// Nothing reported a group; 0 is used until the server reports one.
     Default,
+    /// Still to be found out for this keyboard, by `find_layout_group`.
+    Unknown,
 }
 
 /// Whether the keyboard device accepts events.
@@ -53,6 +65,17 @@ pub(crate) enum DeviceState {
     Paused,
     /// Removed by the server.
     Removed,
+}
+
+/// A device the server added after connecting, as far as it has described it.
+pub(crate) struct AddedDevice {
+    device: ei::Device,
+    keyboard: Option<ei::Keyboard>,
+    keymap: Option<Keymap>,
+    layout_group: Option<u32>,
+    state: DeviceState,
+    /// Whether the server has finished describing it.
+    complete: bool,
 }
 
 /// Events while connecting, converted by reis.
@@ -141,8 +164,9 @@ fn removed_error() -> EiTypeError {
 impl EiType {
     /// Handle every EI message that has already arrived, without blocking.
     ///
-    /// Fails if the server removed the keyboard, disconnected, or the socket
-    /// failed.
+    /// If the server removed the keyboard, this moves to another one it has added.
+    /// Fails if there still is none after [`REPLACEMENT_WAIT`], if the keyboard was
+    /// removed while in use, if the server disconnected, or if the socket failed.
     pub(crate) fn dispatch_events(&mut self) -> Result<(), EiTypeError> {
         let read = self.context.read();
         // Handle what arrived before reporting a failed read, so that a
@@ -176,9 +200,43 @@ impl EiType {
             }
         }
         if self.device_state == DeviceState::Removed {
-            return Err(removed_error());
+            self.replace_keyboard()?;
         }
         Ok(())
+    }
+
+    /// Move to a keyboard the server has added in place of the one it removed.
+    /// Without one, fail once it has been missing for [`REPLACEMENT_WAIT`].
+    ///
+    /// Always fail if the old one was in use. Keys may have got lost then, and GNOME
+    /// (seen in 50) never releases a key that was down: until the connection closes,
+    /// it ignores that key on the new keyboard too.
+    fn replace_keyboard(&mut self) -> Result<(), EiTypeError> {
+        if self.removed_in_use {
+            return Err(removed_error());
+        }
+        let usable = |added: &AddedDevice| added.complete && added.keyboard.is_some();
+        let Some(index) = self.added_devices.iter().position(usable) else {
+            let removed_at = *self.removed_at.get_or_insert_with(Instant::now);
+            if removed_at.elapsed() >= REPLACEMENT_WAIT {
+                return Err(removed_error());
+            }
+            return Ok(());
+        };
+        let added = self.added_devices.remove(index);
+        info!("The EI server replaced the keyboard; using the new one");
+        self.device = added.device;
+        self.keyboard = added.keyboard.expect("checked above");
+        self.device_state = added.state;
+        self.removed_at = None;
+        if self.layout_source != LayoutSource::Explicit {
+            // The old group means nothing in the new keymap.
+            (self.layout_index, self.layout_source) = match added.layout_group {
+                Some(group) => (group, LayoutSource::Server),
+                None => (0, LayoutSource::Unknown),
+            };
+        }
+        self.setup_keymap(added.keymap.as_ref())
     }
 
     fn handle_event(&mut self, event: ei::Event) -> Result<(), EiTypeError> {
@@ -207,24 +265,61 @@ impl EiType {
                 self.serial = serial;
                 if keyboard == self.keyboard {
                     self.follow_server_layout_group(group);
+                } else if let Some(added) = self.added_keyboard(&keyboard) {
+                    added.layout_group = Some(group);
+                }
+            }
+            ei::Event::Keyboard(
+                keyboard,
+                ei::keyboard::Event::Keymap {
+                    keymap_type,
+                    size,
+                    keymap,
+                },
+            ) => {
+                if let Some(added) = self.added_keyboard(&keyboard) {
+                    added.keymap = Some(Keymap {
+                        fd: keymap,
+                        size,
+                        type_: keymap_type,
+                    });
                 }
             }
             ei::Event::Keyboard(keyboard, ei::keyboard::Event::Destroyed { serial }) => {
                 self.serial = serial;
                 if keyboard == self.keyboard {
                     self.set_device_state(DeviceState::Removed);
+                } else if let Some(added) = self.added_keyboard(&keyboard) {
+                    added.keyboard = None;
                 }
             }
+            ei::Event::Seat(_, ei::seat::Event::Device { device }) => {
+                self.added_devices.push(AddedDevice {
+                    device,
+                    keyboard: None,
+                    keymap: None,
+                    layout_group: None,
+                    state: DeviceState::Paused,
+                    complete: false,
+                });
+            }
             ei::Event::Device(device, event) => {
-                let ours = device == *self.device.device();
+                let added = self.added_devices.iter().position(|a| a.device == device);
                 let (serial, state) = match event {
                     ei::device::Event::Paused { serial } => (serial, DeviceState::Paused),
                     ei::device::Event::Resumed { serial } => (serial, DeviceState::Resumed),
                     ei::device::Event::Destroyed { serial } => (serial, DeviceState::Removed),
+                    ei::device::Event::Interface { object } => {
+                        if let (Some(index), Some(keyboard)) = (added, object.downcast()) {
+                            self.added_devices[index].keyboard = Some(keyboard);
+                        }
+                        return Ok(());
+                    }
                     ei::device::Event::Done => {
-                        // A device the server added after connecting. Only the
-                        // keyboard from connecting gets used, but the server
-                        // still expects a ready for this one.
+                        if let Some(index) = added {
+                            self.added_devices[index].complete = true;
+                        }
+                        // The server expects this even if the device is never used.
                         report_device_ready(&device);
                         return self.flush_with_retry();
                     }
@@ -234,8 +329,14 @@ impl EiType {
                     }
                 };
                 self.serial = serial;
-                if ours {
+                if device == self.device {
                     self.set_device_state(state);
+                } else if let Some(index) = added {
+                    if state == DeviceState::Removed {
+                        self.added_devices.remove(index);
+                    } else {
+                        self.added_devices[index].state = state;
+                    }
                 }
             }
             ei::Event::Seat(_, ei::seat::Event::Destroyed { serial }) => self.serial = serial,
@@ -244,15 +345,25 @@ impl EiType {
         Ok(())
     }
 
+    /// The device added after connecting that `keyboard` belongs to.
+    fn added_keyboard(&mut self, keyboard: &ei::Keyboard) -> Option<&mut AddedDevice> {
+        self.added_devices
+            .iter_mut()
+            .find(|added| added.keyboard.as_ref() == Some(keyboard))
+    }
+
     /// Record a pause, resume or removal of the keyboard device.
     fn set_device_state(&mut self, state: DeviceState) {
         let state = match (self.device_state, state) {
-            // Removal is final.
+            // Removal is final for this device.
             (DeviceState::Removed, _) => return,
             // Already resumed and emulating; restarting would be a protocol error.
             (DeviceState::Emulating, DeviceState::Resumed) => return,
             (_, state) => state,
         };
+        if state == DeviceState::Removed {
+            self.removed_in_use = self.typing || !self.held_modifiers.is_empty();
+        }
         if state != self.device_state {
             debug!("Keyboard device: {:?} -> {:?}", self.device_state, state);
             self.device_state = state;
@@ -274,7 +385,7 @@ impl EiType {
                     self.layout_index = group;
                 }
             }
-            LayoutSource::Desktop | LayoutSource::Default => {
+            LayoutSource::Desktop | LayoutSource::Default | LayoutSource::Unknown => {
                 info!("Auto-detected active layout group: {}", group);
                 self.layout_index = group;
                 self.layout_source = LayoutSource::Server;
@@ -300,12 +411,15 @@ impl EiType {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Ok(Wake::Timeout);
             }
+            // Look again when a removed keyboard has been missing for too long.
+            let give_up = self.removed_at.map(|at| at + REPLACEMENT_WAIT);
+            let wake_at = [deadline, give_up].into_iter().flatten().min();
             let input_ready = {
                 let mut fds = vec![PollFd::new(&self.context, PollFlags::IN)];
                 if let Some(input) = input {
                     fds.push(PollFd::from_borrowed_fd(input, PollFlags::IN));
                 }
-                poll_until(&mut fds, deadline)?;
+                poll_until(&mut fds, wake_at)?;
                 // Any returned event (data, hang-up, error) means a read will
                 // make progress or report what went wrong.
                 fds.get(1).is_some_and(|fd| !fd.revents().is_empty())
@@ -319,12 +433,29 @@ impl EiType {
         }
     }
 
+    /// Find out the active layout group, unless it is known. The server should
+    /// report it in a modifiers event right after resuming the keyboard; if it
+    /// doesn't, ask the desktop.
+    pub(crate) fn find_layout_group(&mut self) -> Result<(), EiTypeError> {
+        if self.layout_source == LayoutSource::Unknown
+            && !self.wait_for_server_layout_group(crate::LAYOUT_GROUP_WAIT)?
+        {
+            info!("No layout group from EI protocol, trying compositor-specific detection");
+            self.layout_source = match self.ask_desktop() {
+                Some(index) => {
+                    self.layout_index = index;
+                    LayoutSource::Desktop
+                }
+                None => LayoutSource::Default,
+            };
+        }
+        info!("Using layout index: {}", self.layout_index);
+        Ok(())
+    }
+
     /// Wait up to `timeout` for the server to report the active layout group,
     /// handling other events meanwhile. Returns whether it did.
-    pub(crate) fn wait_for_server_layout_group(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<bool, EiTypeError> {
+    fn wait_for_server_layout_group(&mut self, timeout: Duration) -> Result<bool, EiTypeError> {
         let deadline = Instant::now() + timeout;
         let wake = self.service_until(None, Some(deadline), |typer| {
             typer.layout_source == LayoutSource::Server
@@ -335,14 +466,25 @@ impl EiType {
         Ok(wake == Wake::Done)
     }
 
-    /// Ask the desktop for the active layout group again, if that's where it
-    /// came from. Some servers (Mutter) never report the group over EI, so this
-    /// is the only way to notice a layout switch during a long session.
+    /// Whether the desktop should be asked for the active layout group before the next
+    /// character: if that's where it comes from, and the last answer is too old. Some
+    /// servers (KWin) never report it over EI, so asking is the only way to notice a
+    /// switch.
+    pub(crate) fn should_ask_desktop(&self) -> bool {
+        self.layout_source == LayoutSource::Desktop
+            && (self.desktop_answer_until).is_none_or(|until| Instant::now() >= until)
+    }
+
+    /// Don't use the desktop's last answer any more. Called before each text, as the
+    /// user may have switched layouts since the last one, however short ago that was.
+    pub(crate) fn forget_desktop_answer(&mut self) {
+        self.desktop_answer_until = None;
+    }
+
+    /// Ask the desktop for the active layout group again. This takes up to
+    /// [`LAYOUT_QUERY_TIMEOUT`](crate::LAYOUT_QUERY_TIMEOUT) if the desktop hangs.
     pub(crate) fn refresh_desktop_layout_group(&mut self) {
-        if self.layout_source != LayoutSource::Desktop {
-            return;
-        }
-        if let Some(index) = crate::detect_active_layout_index() {
+        if let Some(index) = self.ask_desktop() {
             if index != self.layout_index {
                 info!(
                     "Active layout group changed: {} -> {}",
@@ -353,9 +495,19 @@ impl EiType {
         }
     }
 
+    fn ask_desktop(&mut self) -> Option<u32> {
+        let start = Instant::now();
+        let answer = crate::detect_active_layout_index();
+        // If the desktop is slow to answer, don't spend most of a text asking.
+        let age = LAYOUT_ANSWER_AGE.max(start.elapsed() * 10);
+        self.desktop_answer_until = Some(Instant::now() + age);
+        answer
+    }
+
     /// Block until `input` is readable (or hung up), handling EI events
     /// meanwhile so the connection stays healthy however long the wait. Fails
-    /// as soon as the server removes the keyboard or ends the session.
+    /// if the server ends the session, or removes the keyboard without adding
+    /// another.
     pub(crate) fn wait_for_input(&mut self, input: BorrowedFd<'_>) -> Result<(), EiTypeError> {
         self.service_until(Some(input), None, |_| false)?;
         Ok(())
@@ -370,16 +522,21 @@ impl EiType {
         Ok(())
     }
 
-    /// Make sure the keyboard can take events: wait out a pause (handling
-    /// events meanwhile), start emulation after a resume, and fail if the
-    /// server removed the device. Sending while paused would be discarded.
-    pub(crate) fn ensure_keyboard_ready(&mut self) -> Result<(), EiTypeError> {
-        self.wait_until_ready(None)?;
+    /// Handle every event that has arrived, and fail if there is no keyboard any
+    /// more.
+    pub(crate) fn check_keyboard(&mut self) -> Result<(), EiTypeError> {
+        self.service_until(None, None, |typer| {
+            typer.device_state != DeviceState::Removed
+        })?;
         Ok(())
     }
 
-    /// [`ensure_keyboard_ready`](Self::ensure_keyboard_ready), but give up
-    /// waiting for a resume at `deadline` (if given). Returns whether the
+    /// Make sure the keyboard can take events: wait out a pause (handling
+    /// events meanwhile), start emulation after a resume, and fail if the
+    /// server removed the device without adding another. Sending while paused
+    /// would be discarded.
+    ///
+    /// Gives up waiting for a resume at `deadline` (if given). Returns whether the
     /// keyboard is ready.
     pub(crate) fn wait_until_ready(
         &mut self,
@@ -388,6 +545,10 @@ impl EiType {
         loop {
             match self.device_state {
                 DeviceState::Emulating => return Ok(true),
+                DeviceState::Resumed if self.layout_source == LayoutSource::Unknown => {
+                    // May find that the keyboard has been paused or removed again.
+                    self.find_layout_group()?;
+                }
                 DeviceState::Resumed => {
                     debug!("Starting emulation");
                     self.start_emulating()?;
@@ -407,9 +568,34 @@ impl EiType {
                     }
                     info!("The EI server resumed the keyboard");
                 }
-                DeviceState::Removed => return Err(removed_error()),
+                DeviceState::Removed => self.check_keyboard()?,
             }
         }
+    }
+
+    /// Handle every event that has arrived. Returns whether the keyboard can take
+    /// events now; if not, [`wait_for_keyboard`](Self::wait_for_keyboard) may take long.
+    #[cfg(feature = "python")]
+    pub(crate) fn is_ready(&mut self) -> Result<bool, EiTypeError> {
+        self.dispatch_events()?;
+        Ok(self.device_state == DeviceState::Emulating)
+    }
+
+    /// Handle every event that has arrived, and wait until the keyboard can take
+    /// events. Fails if the server keeps it paused for longer than `patience` (if
+    /// given).
+    pub(crate) fn wait_for_keyboard(
+        &mut self,
+        patience: Option<Duration>,
+    ) -> Result<(), EiTypeError> {
+        self.dispatch_events()?;
+        let deadline = patience.map(|patience| Instant::now() + patience);
+        if !self.wait_until_ready(deadline)? {
+            return Err(EiTypeError::Typing(
+                "The EI server has paused the keyboard".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Execute a single action like [`execute_action`](Self::execute_action),
@@ -419,18 +605,34 @@ impl EiType {
     /// Events from the server are handled before every key event and during
     /// the delay between them. While the server has the keyboard paused
     /// nothing is sent: this waits for it to resume, restarts emulation and
-    /// presses held modifiers again, as the pause released them. If the server
-    /// removes the keyboard or ends the session, this returns
-    /// [`EiTypeError::Connection`].
+    /// presses held modifiers again, as the pause released them.
     ///
-    /// Use it for actions that follow [`type_stream`](Self::type_stream),
+    /// If the server has replaced the keyboard since the last action, as GNOME does
+    /// when the list of layouts changes, this uses the new one. If that happens
+    /// during the action or while a modifier is held, or if the server removes the
+    /// keyboard or ends the session, this returns [`EiTypeError::Connection`], and
+    /// so does every later call: connect again.
+    ///
+    /// Use it on a connection that stays open, where the layout can change between
+    /// two texts, and for actions that follow [`type_stream`](Self::type_stream),
     /// which can return with the keyboard paused.
     pub fn execute_action_serviced(&mut self, action: &Action) -> Result<(), EiTypeError> {
+        self.forget_desktop_answer();
+        self.run_serviced(action, None)
+    }
+
+    /// [`execute_action_serviced`](Self::execute_action_serviced), but fail if the
+    /// keyboard stays paused for longer than `patience` (if given). Before a new text,
+    /// call [`forget_desktop_answer`](Self::forget_desktop_answer).
+    pub(crate) fn run_serviced(
+        &mut self,
+        action: &Action,
+        patience: Option<Duration>,
+    ) -> Result<(), EiTypeError> {
         match action {
             Action::Type(text) => {
                 debug!("Typing text: {:?}", text);
-                self.refresh_desktop_layout_group();
-                let mut keys = Serviced(self);
+                let mut keys = Serviced::new(self, patience);
                 for ch in text.chars() {
                     tap_with(&mut keys, Tap::Char(ch))?;
                 }
@@ -439,19 +641,19 @@ impl EiType {
             Action::Key(name) | Action::ModifierPress(name) => {
                 let keycode = self.keycode_for(name)?;
                 debug!("Pressing key: {} (keycode {})", name, keycode);
-                tap_with(&mut Serviced(self), Tap::Key(keycode))
+                tap_with(&mut Serviced::new(self, patience), Tap::Key(keycode))
             }
             Action::ModifierHold(name) => {
                 let keycode = self.keycode_for(name)?;
                 debug!("Holding modifier: {} (keycode {})", name, keycode);
-                let mut keys = Serviced(self);
+                let mut keys = Serviced::new(self, patience);
                 loop {
                     keys.prepare()?;
                     if keys.send(keycode, true)? {
                         break;
                     }
                 }
-                self.held_modifiers.push(keycode);
+                keys.typer.held_modifiers.push(keycode);
                 Ok(())
             }
         }
@@ -461,23 +663,41 @@ impl EiType {
 /// Sends key events while keeping up with the server: it handles events
 /// before every key event and during delays, sends nothing while the keyboard
 /// is paused, and waits for it to resume before typing the next character.
-pub(crate) struct Serviced<'a>(pub(crate) &'a mut EiType);
+pub(crate) struct Serviced<'a> {
+    typer: &'a mut EiType,
+    /// How long to wait for a paused keyboard; forever if `None`.
+    patience: Option<Duration>,
+}
+
+impl<'a> Serviced<'a> {
+    pub(crate) fn new(typer: &'a mut EiType, patience: Option<Duration>) -> Self {
+        Self { typer, patience }
+    }
+}
+
+impl Drop for Serviced<'_> {
+    fn drop(&mut self) {
+        self.typer.typing = false;
+    }
+}
 
 impl KeySender for Serviced<'_> {
     fn prepare(&mut self) -> Result<(), EiTypeError> {
-        self.0.dispatch_events()?;
-        self.0.ensure_keyboard_ready()
+        self.typer.wait_for_keyboard(self.patience)
     }
 
     fn resolve(&mut self, ch: char) -> Result<Keystroke, EiTypeError> {
-        self.0.resolve_char(ch)
+        if self.typer.should_ask_desktop() {
+            self.typer.refresh_desktop_layout_group();
+        }
+        self.typer.resolve_char(ch)
     }
 
     fn send(&mut self, keycode: u32, pressed: bool) -> Result<bool, EiTypeError> {
-        let typer = &mut *self.0;
+        let typer = &mut *self.typer;
         typer.dispatch_events()?;
         if typer.device_state != DeviceState::Emulating {
-            debug!("Keyboard paused; not sending key {}", keycode);
+            debug!("Keyboard not ready; not sending key {}", keycode);
             return Ok(false);
         }
         trace!(
@@ -490,6 +710,7 @@ impl KeySender for Serviced<'_> {
         } else {
             KeyState::Released
         };
+        typer.typing = true;
         typer.keyboard.key(keycode, state);
         if let Err(e) = typer.send_frame() {
             // A failed write usually means the server went away; the reason it
@@ -500,8 +721,8 @@ impl KeySender for Serviced<'_> {
     }
 
     fn delay(&mut self) -> Result<(), EiTypeError> {
-        let delay = self.0.delay;
-        self.0.service_for(delay)
+        let delay = self.typer.delay;
+        self.typer.service_for(delay)
     }
 }
 
@@ -513,7 +734,10 @@ fn wait_readable(fd: impl AsFd) -> Result<(), EiTypeError> {
 /// Wait until one of `fds` has an event or `deadline` (if given) passes. A
 /// signal doesn't postpone the deadline: the time left is worked out again
 /// after each interruption.
-fn poll_until(fds: &mut [PollFd<'_>], deadline: Option<Instant>) -> Result<(), EiTypeError> {
+pub(crate) fn poll_until(
+    fds: &mut [PollFd<'_>],
+    deadline: Option<Instant>,
+) -> Result<(), EiTypeError> {
     loop {
         // A time left too long for a timespec is as good as no deadline.
         let timeout = deadline.and_then(|deadline| {

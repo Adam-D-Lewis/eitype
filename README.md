@@ -118,8 +118,11 @@ printf 'hello\nworld\n' | eitype -
   eitype sends nothing until it resumes, then carries on. This goes for TEXT,
   `-k` and `-P` after `-` too. If input ends while the keyboard is paused and
   nothing is left to type, eitype exits without waiting for it to resume.
+- If you add or remove a layout in GNOME's settings while eitype waits for
+  input, it goes on with the new layouts. If that happens while it is typing or
+  holding a `-M` modifier, it exits with an error, as GNOME can lose keys then.
 - If the compositor removes the keyboard or ends the session, eitype exits
-  with an error (status 1) straight away, even while waiting for input,
+  with an error (status 1) within a second, even while waiting for input,
   instead of reconnecting, which could bring the permission dialog back.
   Input that hadn't been typed yet is not typed.
 - **Locking the screen doesn't necessarily stop the typing.** On KDE Plasma 6.6,
@@ -258,6 +261,8 @@ eitype --layout-index 1 "Hello"
 
 Use `-vv` to see all available layouts in the keymap.
 
+If you switch layouts while a connection is open, eitype follows, unless you set the layout index. This goes for [`eitype -`](#streaming-from-stdin), Python, and `type_stream` and `execute_action_serviced` in Rust. KDE doesn't report switches, so there eitype asks up to 10 times a second while it types, so a few letters can come out wrong if you switch in the middle of a text.
+
 ### Environment Variables
 
 The fallback can also come from the standard XKB environment variables. eitype doesn't read them itself: libxkbcommon does, only when eitype has to build a keymap because the EI server provides none, and only for settings not passed as CLI options. When the server provides a keymap, they have no effect, and eitype doesn't warn about them.
@@ -327,6 +332,24 @@ typer, _ = EiType.connect_portal_with_token(saved_token)
 typer.type_text("No dialog this time!")
 ```
 
+### Keeping a connection open
+
+A long-running program can keep one connection and type through it whenever it
+needs to. Each text is typed for the layout that is active at that moment.
+
+`type_text()`, `press_key()`, `hold_modifier()` and `press_modifier()` raise a
+`RuntimeError` if the text can't be typed:
+
+- The compositor has paused the keyboard, and doesn't resume it within 3 seconds.
+  The connection still works once it does.
+- The compositor has removed the keyboard or ended the session. Close the
+  connection and connect again.
+- You added or removed a layout in GNOME's settings during the call, or while a
+  modifier was held. GNOME can lose keys then, so close the connection and connect
+  again. Between two texts, such a change does no harm.
+
+If the error comes in the middle of a text, the first part has been typed.
+
 ## Thread Safety
 
 `EiType` is `Send` but not `Sync`. You can **move** an instance between threads —
@@ -379,6 +402,10 @@ uses). Pass an unbuffered reader such as a `File` or `UnixStream`, not a
 `BufReader` or `StdinLock`. It can return with the keyboard paused, so run
 anything that follows it with `EiType::execute_action_serviced`, which keeps
 up with the server in the same way and waits for the keyboard to resume.
+
+Use `execute_action_serviced` on any connection that stays open, too.
+`type_text`, `press_key` and the other `&self` methods don't notice when the
+keyboard layout changes, and then type the wrong characters or nothing.
 
 Connecting fails with an error, rather than waiting indefinitely, if the
 compositor pauses the keyboard while eitype connects and doesn't resume it

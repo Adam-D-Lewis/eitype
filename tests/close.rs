@@ -5,7 +5,7 @@
 //! reach a real desktop and never type into a real window.
 
 use eitype::{EiType, EiTypeConfig};
-use reis::eis::{self, callback::Callback, device::DeviceType, keyboard::KeyState};
+use reis::eis::{self, callback::Callback, device::DeviceType, keyboard::KeyState, Keyboard};
 use reis::handshake::EisHandshaker;
 use reis::request::{Device, DeviceCapability, EisRequest, EisRequestConverter, Seat};
 use reis::PendingRequestResult;
@@ -20,6 +20,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const TEXT: &str = "the quick brown fox";
+
+/// Keys that make the fake server do something, for a client in another process.
+/// F1 switches to the second keyboard layout, and F2 pauses the keyboard.
+const KEY_F1: u32 = 59;
+const KEY_F2: u32 = 60;
 
 /// What the fake server does when the client asks for a sync.
 #[derive(Clone, Copy)]
@@ -67,6 +72,7 @@ impl FakeServer {
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
+        let _ = std::fs::remove_dir_all(&dir); // Left over from a failed test.
         std::fs::create_dir(&dir).expect("create a directory for the socket");
         let socket = dir.join("eis");
         let listener = UnixListener::bind(&socket).expect("bind the socket");
@@ -199,6 +205,18 @@ fn serve(client: UnixStream, on_sync: OnSync, files: &Path) -> Vec<Seen> {
             }
             while let Some(request) = converter.next_request() {
                 if let EisRequest::KeyboardKey(key) = &request {
+                    match (key.key, key.state, &keyboard) {
+                        (KEY_F1, KeyState::Released, Some(device)) => {
+                            let keyboard = device.interface::<Keyboard>().unwrap();
+                            converter
+                                .handle()
+                                .with_next_serial(|serial| keyboard.modifiers(serial, 0, 0, 0, 1));
+                        }
+                        (KEY_F2, KeyState::Released, Some(device)) => device.paused(),
+                        _ => {}
+                    }
+                    // Sent before the key is written, for a client that waits for that.
+                    let _ = context.flush();
                     let released = key.state == KeyState::Released;
                     let byte = key.key as u8 + if released { 128 } else { 0 };
                     keys.write_all(&[byte]).expect("write a key");
@@ -412,4 +430,13 @@ fn python_threads_run_while_one_types() {
         "{:?}",
         seen
     );
+}
+
+/// Runs on request, like the tests above.
+#[test]
+#[ignore = "needs EITYPE_TEST_PYTHON, a Python with eitype installed"]
+fn python_follows_a_layout_switch() {
+    let server = FakeServer::start(OnSync::AnswerLate);
+    run_python("follow_layout.py", &server, &[]);
+    server.finish();
 }
