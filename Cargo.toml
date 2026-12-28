@@ -20,7 +20,7 @@ path = "src/main.rs"
 
 [dependencies]
 # EI protocol implementation
-reis = "0.5"
+reis = "0.7"
 
 # Event loop
 calloop = "0.14"

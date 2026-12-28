@@ -57,7 +57,7 @@ mod session;
 mod stream;
 
 use keystroke::{tap_with, Direct, Keystroke, Tap};
-use session::{DeviceState, LayoutSource, SetupEvents};
+use session::{report_device_ready, DeviceState, LayoutSource, SetupEvents};
 
 /// Global tokio runtime for portal connections.
 /// Using a single runtime avoids issues with zbus/DBus connection state
@@ -1225,7 +1225,7 @@ impl EiType {
             match event {
                 EiEvent::Disconnected(disconnected) => {
                     let reason = disconnected.reason;
-                    let explanation = &disconnected.explanation;
+                    let explanation = disconnected.explanation.as_deref().unwrap_or_default();
                     error!("Disconnected: {:?} - {}", reason, explanation);
                     return Err(EiTypeError::Connection(
                         "Disconnected from EI server".to_string(),
@@ -1235,7 +1235,7 @@ impl EiType {
                 EiEvent::SeatAdded(seat_added) => {
                     let seat = &seat_added.seat;
                     debug!("Seat added: {:?}", seat.name());
-                    seat.bind_capabilities(&[DeviceCapability::Keyboard]);
+                    seat.bind_capabilities(DeviceCapability::Keyboard.into());
                     connection
                         .flush()
                         .map_err(|e| EiTypeError::Connection(e.to_string()))?;
@@ -1244,6 +1244,10 @@ impl EiType {
                 EiEvent::DeviceAdded(device_added) => {
                     let device = &device_added.device;
                     debug!("Device added: {:?}", device.name());
+                    report_device_ready(device.device());
+                    connection
+                        .flush()
+                        .map_err(|e| EiTypeError::Connection(e.to_string()))?;
                 }
 
                 EiEvent::DeviceResumed(device_resumed) => {
@@ -1419,13 +1423,9 @@ impl EiType {
             match self.connection.flush() {
                 Ok(()) => return Ok(()),
                 Err(e) => {
-                    // Check if this is EAGAIN/EWOULDBLOCK (errno 11 on Linux)
-                    // Use raw_os_error() to avoid rustix version mismatch issues
-                    // (reis uses a different rustix version than our direct dependency)
-                    let raw_errno = e.raw_os_error();
-                    let is_would_block = raw_errno == 11; // EAGAIN == EWOULDBLOCK on Linux
-
-                    if !is_would_block {
+                    // EWOULDBLOCK (the same errno as EAGAIN on Linux) means
+                    // the socket buffer is full.
+                    if e != rustix::io::Errno::WOULDBLOCK {
                         // Not a recoverable error, fail immediately
                         return Err(EiTypeError::Typing(e.to_string()));
                     }
@@ -2325,13 +2325,10 @@ mod tests {
     }
 
     #[test]
-    fn test_eagain_errno_value() {
-        // Document the expected errno for EAGAIN on Linux.
-        // flush_with_retry() checks raw_os_error() == 11 to detect
-        // when the socket buffer is full and we should retry.
-        assert_eq!(libc::EAGAIN, 11);
-        // On Linux, EWOULDBLOCK is the same as EAGAIN
-        assert_eq!(libc::EWOULDBLOCK, libc::EAGAIN);
+    fn test_would_block_is_eagain() {
+        // flush_with_retry() retries on EWOULDBLOCK, which also covers EAGAIN
+        // because Linux uses one errno for both.
+        assert_eq!(rustix::io::Errno::WOULDBLOCK, rustix::io::Errno::AGAIN);
     }
 
     /// Create a minimal two-layout XKB keymap where SPCE only defines one group.
