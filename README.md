@@ -396,7 +396,7 @@ pixi run -e dev lint
 
 ## Requirements
 
-- Rust 1.70+
+- Rust 1.89+
 - Python 3.10+ (only for Python bindings)
 - libxkbcommon (handled automatically by pixi, or install manually)
 
