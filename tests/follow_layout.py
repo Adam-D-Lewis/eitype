@@ -69,8 +69,10 @@ typer.type_text("z")
 # If the desktop never answers, other threads run while this one waits for it, also while
 # a modifier is held. Then the last known layout is used.
 typer.hold_modifier("shift")
-# From the start, and in the middle: this text takes longer than an answer is used.
-for answer, text in (("never", "z"), ("1 never", "z" * 15)):
+# From the start, and in the middle. An answer is used for 10 times as long as it took to
+# get, so this text is long enough for a slow computer to ask again before it ends.
+LONG = 300
+for answer, text in (("never", "z"), ("1 never", "z" * LONG)):
     desktop_answers(answer)
     ticks_before = ticks
     typer.type_text(text)
@@ -103,6 +105,6 @@ for call in (
     assert ticks > ticks_before + 20, "the other thread didn't run meanwhile"
 
 typer.close()
-expected = taps(Z, Y) + bytes([SHIFT]) + taps(Y) * 16 + bytes([SHIFT + 128])
+expected = taps(Z, Y) + bytes([SHIFT]) + taps(Y) * (1 + LONG) + bytes([SHIFT + 128])
 expected += taps(Z, F1, Y, F2)
 assert keys.read_bytes() == expected, list(keys.read_bytes())
