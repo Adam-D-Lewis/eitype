@@ -34,6 +34,7 @@
 use log::{debug, error, info, trace, warn};
 use reis::ei::{self, handshake::ContextType, keyboard::KeyState};
 use reis::event::{DeviceCapability, EiEvent};
+use reis::PendingRequestResult;
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -1105,6 +1106,11 @@ fn compile_default_keymap(xkb_context: &xkb::Context) -> Result<xkb::Keymap, EiT
 // Main EiType Struct
 // ============================================================================
 
+/// How long [`EiType::close`] waits for the EI server to process the last keys.
+/// It normally answers within a few milliseconds; the limit only keeps a server
+/// that is stuck from blocking the caller forever.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Main interface for typing text via EI protocol.
 ///
 /// # Thread safety
@@ -1115,6 +1121,8 @@ fn compile_default_keymap(xkb_context: &xkb::Context) -> Result<xkb::Keymap, EiT
 /// for the one caveat (concurrent typing interleaves keystrokes).
 #[cfg_attr(feature = "python", pyclass)]
 pub struct EiType {
+    /// The EI socket, read when closing to wait for the server.
+    context: ei::Context,
     connection: reis::event::Connection,
     device: reis::event::Device,
     keyboard: ei::Keyboard,
@@ -1288,6 +1296,7 @@ impl EiType {
         info!("Using layout index: {}", layout_index);
 
         let mut eitype = Self {
+            context,
             connection,
             device,
             keyboard,
@@ -1349,12 +1358,6 @@ impl EiType {
         let serial = self.connection.serial();
         self.device.device().start_emulating(serial, self.sequence);
         self.sequence += 1;
-        self.flush_with_retry()
-    }
-
-    fn stop_emulating(&mut self) -> Result<(), EiTypeError> {
-        let serial = self.connection.serial();
-        self.device.device().stop_emulating(serial);
         self.flush_with_retry()
     }
 
@@ -1581,12 +1584,90 @@ impl EiType {
         Ok(())
     }
 
+    /// Send everything still queued, then wait until the EI server has processed
+    /// it, until `deadline` at the latest.
+    ///
+    /// `ei_connection.sync` asks the server for a callback, which it sends only
+    /// after handling every earlier request.
+    fn wait_for_server(&self, deadline: Instant) -> Result<(), EiTypeError> {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        use rustix::io::Errno;
+
+        let callback = self.connection.connection().sync(1);
+        loop {
+            // reis buffers all it reads, and the socket doesn't show as readable
+            // for messages waiting there, so handle those before polling.
+            while let Some(message) = self.context.pending_event() {
+                match message {
+                    PendingRequestResult::Request(ei::Event::Callback(
+                        done,
+                        ei::callback::Event::Done { .. },
+                    )) if done == callback => return Ok(()),
+                    PendingRequestResult::Request(ei::Event::Connection(
+                        _,
+                        ei::connection::Event::Ping { ping },
+                    )) => ping.done(0), // Sent by the flush below.
+                    PendingRequestResult::Request(ei::Event::Connection(
+                        _,
+                        ei::connection::Event::Disconnected { reason, .. },
+                    )) => {
+                        return Err(EiTypeError::Connection(format!(
+                            "the EI server ended the session ({:?})",
+                            reason
+                        )));
+                    }
+                    PendingRequestResult::ParseError(e) => {
+                        return Err(EiTypeError::Connection(e.to_string()))
+                    }
+                    other => trace!("Ignoring while closing: {:?}", other),
+                }
+            }
+
+            // Not flush_with_retry(): its own waiting would ignore the deadline.
+            // What doesn't fit in the socket yet stays queued for the next round.
+            let interest = match self.connection.flush() {
+                Ok(()) => PollFlags::IN,
+                Err(e) if e.raw_os_error() == Errno::AGAIN.raw_os_error() => {
+                    PollFlags::IN | PollFlags::OUT
+                }
+                Err(e) => return Err(EiTypeError::Connection(e.to_string())),
+            };
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(EiTypeError::Connection(
+                    "the EI server didn't answer in time".to_string(),
+                ));
+            }
+            let remaining = Timespec {
+                tv_sec: remaining.as_secs() as _,
+                tv_nsec: remaining.subsec_nanos() as _,
+            };
+            match poll(
+                &mut [PollFd::new(&self.context, interest)],
+                Some(&remaining),
+            ) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Ok(_) => {}
+                Err(e) => return Err(EiTypeError::Connection(e.to_string())),
+            }
+            // Reads nothing, without an error, if the socket is only writable.
+            self.context
+                .read()
+                .map_err(|e| EiTypeError::Connection(e.to_string()))?;
+        }
+    }
+
     /// Explicitly close the connection and release all resources.
     ///
     /// This method should be called when you're done with the EiType instance,
     /// especially before attempting to create a new connection. While the Drop
     /// implementation will clean up automatically, calling close() explicitly
     /// ensures proper cleanup and avoids potential issues with reconnection.
+    ///
+    /// It first waits until the EI server has processed every key sent, normally
+    /// a few milliseconds and at most 5 seconds. Without that, a program that
+    /// exits right after typing can lose the end of the text.
     ///
     /// After calling close(), this instance should not be used anymore.
     pub fn close(&mut self) {
@@ -1597,11 +1678,21 @@ impl EiType {
 
         debug!("Closing EiType connection");
 
-        // Release any held modifiers
-        let _ = self.release_modifiers();
+        // Release any held modifiers and stop emulating. These are only queued
+        // here: wait_for_server sends them, so that one deadline covers it all.
+        let serial = self.connection.serial();
+        for keycode in self.held_modifiers.drain(..).rev() {
+            debug!("Releasing held modifier keycode {}", keycode);
+            self.keyboard.key(keycode, KeyState::Released);
+            self.device.device().frame(serial, get_timestamp());
+        }
+        self.device.device().stop_emulating(serial);
 
-        // Stop emulating
-        let _ = self.stop_emulating();
+        // Wait for the server to catch up: GNOME drops the keys it hasn't
+        // processed yet when the process exits (#28).
+        if let Err(e) = self.wait_for_server(Instant::now() + CLOSE_TIMEOUT) {
+            warn!("The end of the typed text may be missing: {}", e);
+        }
 
         // Send disconnect request to the EI server
         // This tells the server we're intentionally disconnecting
@@ -1616,6 +1707,10 @@ impl EiType {
 
 impl Drop for EiType {
     fn drop(&mut self) {
+        // Don't release or take the GIL here, unlike in py_close(): this may run on
+        // a Rust thread that doesn't hold it, while whoever does waits for this
+        // thread. So when Python drops the last reference without close(), its
+        // other threads wait too.
         // Use close() which handles all cleanup including EI disconnect
         self.close();
     }
@@ -1660,36 +1755,46 @@ impl EiType {
 
     /// Type a string of text
     #[pyo3(name = "type_text")]
-    fn py_type_text(&self, text: &str) -> PyResult<()> {
-        self.type_text(text)
+    fn py_type_text(slf: &Bound<'_, Self>, text: &str) -> PyResult<()> {
+        slf.try_borrow()
+            .map_err(|_| closing_error())?
+            .type_text(text)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Press and release a special key
     #[pyo3(name = "press_key")]
-    fn py_press_key(&self, key_name: &str) -> PyResult<()> {
-        self.press_key(key_name)
+    fn py_press_key(slf: &Bound<'_, Self>, key_name: &str) -> PyResult<()> {
+        slf.try_borrow()
+            .map_err(|_| closing_error())?
+            .press_key(key_name)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Hold a modifier key
     #[pyo3(name = "hold_modifier")]
-    fn py_hold_modifier(&mut self, mod_name: &str) -> PyResult<()> {
-        self.hold_modifier(mod_name)
+    fn py_hold_modifier(slf: &Bound<'_, Self>, mod_name: &str) -> PyResult<()> {
+        slf.try_borrow_mut()
+            .map_err(|_| closing_error())?
+            .hold_modifier(mod_name)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Press and release a modifier key
     #[pyo3(name = "press_modifier")]
-    fn py_press_modifier(&self, mod_name: &str) -> PyResult<()> {
-        self.press_modifier(mod_name)
+    fn py_press_modifier(slf: &Bound<'_, Self>, mod_name: &str) -> PyResult<()> {
+        slf.try_borrow()
+            .map_err(|_| closing_error())?
+            .press_modifier(mod_name)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Release all held modifiers
     #[pyo3(name = "release_modifiers")]
-    fn py_release_modifiers(&mut self) -> PyResult<()> {
-        self.release_modifiers()
+    fn py_release_modifiers(slf: &Bound<'_, Self>) -> PyResult<()> {
+        slf.try_borrow_mut()
+            .map_err(|_| closing_error())?
+            .release_modifiers()
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -1700,10 +1805,16 @@ impl EiType {
     /// destructor will clean up automatically, calling close() explicitly
     /// ensures proper cleanup and avoids potential issues with reconnection.
     ///
+    /// It first waits until the EI server has processed every key sent, normally
+    /// a few milliseconds and at most 5 seconds. Other Python threads keep
+    /// running meanwhile, which they don't if the object is only deleted. If one
+    /// of them also calls close(), that call returns once the connection is
+    /// closed. The other methods raise a RuntimeError during the wait.
+    ///
     /// After calling close(), this instance should not be used anymore.
     #[pyo3(name = "close")]
-    fn py_close(&mut self) {
-        self.close();
+    fn py_close(slf: &Bound<'_, Self>) -> PyResult<()> {
+        close_without_gil(slf)
     }
 
     /// Context manager entry - returns self for use with `with` statement.
@@ -1721,14 +1832,42 @@ impl EiType {
     /// ```
     #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
     fn __exit__(
-        &mut self,
+        slf: &Bound<'_, Self>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
-    ) -> bool {
-        self.close();
-        false // Don't suppress exceptions
+    ) -> PyResult<bool> {
+        close_without_gil(slf)?;
+        Ok(false) // Don't suppress exceptions
     }
+}
+
+/// Close the connection while other Python threads run. If one of them is closing
+/// it already, wait until it has.
+#[cfg(feature = "python")]
+fn close_without_gil(slf: &Bound<'_, EiType>) -> PyResult<()> {
+    let py = slf.py();
+    // Longer than close() takes, so this only ends the wait if something else
+    // keeps the connection borrowed.
+    let deadline = Instant::now() + CLOSE_TIMEOUT + Duration::from_secs(1);
+    loop {
+        match slf.try_borrow_mut() {
+            Ok(mut typer) => {
+                let typer = &mut *typer;
+                py.detach(|| typer.close());
+                return Ok(());
+            }
+            Err(e) if Instant::now() >= deadline => return Err(e.into()),
+            Err(_) => py.detach(|| std::thread::sleep(Duration::from_millis(5))),
+        }
+    }
+}
+
+/// The error for using a connection that another thread is closing. Only close()
+/// lets other threads run, so nothing else can keep it borrowed under the GIL.
+#[cfg(feature = "python")]
+fn closing_error() -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err("another thread is closing this connection")
 }
 
 #[cfg(feature = "python")]

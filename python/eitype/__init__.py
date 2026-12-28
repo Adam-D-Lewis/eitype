@@ -124,7 +124,9 @@ class EiType:
         that created it (e.g. a worker in a ``ThreadPoolExecutor``), but you must
         not call its methods from two threads at the same time. On a standard
         CPython interpreter the GIL serializes calls for you; on a free-threaded
-        (no-GIL) build, guard the instance with your own lock.
+        (no-GIL) build, guard the instance with your own lock. While one thread
+        waits in ``close()``, a second ``close()`` waits too, and any other call
+        raises a ``RuntimeError``.
     """
 
     @staticmethod
