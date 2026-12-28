@@ -34,11 +34,18 @@
 use log::{debug, error, info, trace, warn};
 use reis::ei::{self, keyboard::KeyState};
 use reis::event::{DeviceCapability, EiEvent};
+use reis::PendingRequestResult;
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+#[cfg(feature = "python")]
+use std::{
+    collections::VecDeque,
+    sync::{Condvar, MutexGuard},
+    thread::ThreadId,
+};
 use thiserror::Error;
 use xkbcommon::xkb;
 
@@ -110,17 +117,30 @@ pub enum EiTypeError {
 // Configuration Types
 // ============================================================================
 
-/// Configuration for keyboard layout and typing behavior
+/// Configuration for keyboard layout and typing behavior.
+///
+/// The EI server (the compositor) interprets every key that eitype sends with its
+/// own keymap, and the EI protocol gives clients no way to replace that keymap.
+/// So whenever the server provides a keymap, eitype uses it to turn characters
+/// into keys, and `layout`, `variant`, `model` and `options` are ignored (with a
+/// logged warning). Those four settings are only a fallback for servers that
+/// provide no keymap; if none of them is set either, the system default XKB
+/// keymap is used. `layout_index` picks among the layouts of whichever keymap is
+/// in use, including the server's.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "python", pyclass)]
 pub struct EiTypeConfig {
-    /// XKB keyboard layout (e.g., "us", "de", "fr")
+    /// XKB keyboard layout (e.g., "us", "de", "fr").
+    /// Only used when the EI server provides no keymap.
     pub layout: Option<String>,
-    /// XKB keyboard variant (e.g., "dvorak", "colemak")
+    /// XKB keyboard variant (e.g., "dvorak", "colemak").
+    /// Only used when the EI server provides no keymap, and only together with `layout`.
     pub variant: Option<String>,
-    /// XKB keyboard model (e.g., "pc104", "pc105")
+    /// XKB keyboard model (e.g., "pc104", "pc105").
+    /// Only used when the EI server provides no keymap.
     pub model: Option<String>,
-    /// XKB keyboard options (e.g., "ctrl:nocaps")
+    /// XKB keyboard options (e.g., "ctrl:nocaps").
+    /// Only used when the EI server provides no keymap.
     pub options: Option<String>,
     /// Layout index to use when multiple layouts are available.
     /// `None` = auto-detect from EI protocol, `Some(n)` = explicit override.
@@ -154,7 +174,10 @@ impl EiTypeConfig {
 }
 
 impl EiTypeConfig {
-    /// Create config from environment variables
+    /// Create config from the `XKB_DEFAULT_*` environment variables.
+    ///
+    /// Like the fields they fill in, these only take effect when the EI server
+    /// provides no keymap.
     pub fn from_env() -> Self {
         Self {
             layout: std::env::var("XKB_DEFAULT_LAYOUT").ok(),
@@ -166,12 +189,29 @@ impl EiTypeConfig {
         }
     }
 
+    /// The XKB keymap settings by name, whether set or not.
+    fn xkb_settings(&self) -> [(&'static str, Option<&str>); 4] {
+        [
+            ("layout", self.layout.as_deref()),
+            ("variant", self.variant.as_deref()),
+            ("model", self.model.as_deref()),
+            ("options", self.options.as_deref()),
+        ]
+    }
+
     /// Check if any XKB configuration is specified
     fn is_specified(&self) -> bool {
-        self.layout.is_some()
-            || self.variant.is_some()
-            || self.model.is_some()
-            || self.options.is_some()
+        self.xkb_settings().iter().any(|(_, value)| value.is_some())
+    }
+
+    /// The XKB keymap settings that are set, for log messages,
+    /// e.g. `layout="de", variant="nodeadkeys"`.
+    fn describe_xkb_settings(&self) -> String {
+        self.xkb_settings()
+            .iter()
+            .filter_map(|(name, value)| value.map(|value| format!("{name}={value:?}")))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -916,8 +956,150 @@ fn connect_via_socket(path: &Path) -> Result<UnixStream, EiTypeError> {
 }
 
 // ============================================================================
+// Keymap Selection
+// ============================================================================
+
+/// Where the keymap that turns characters into keycodes comes from.
+///
+/// `S` is the server's keymap (`&reis::event::Keymap` in practice). It is generic
+/// so the precedence can be unit-tested without an EI connection.
+#[derive(Debug, PartialEq, Eq)]
+enum KeymapSource<S> {
+    /// The keymap the EI server provided for the keyboard device.
+    Server(S),
+    /// A keymap compiled from the XKB settings in [`EiTypeConfig`].
+    Config,
+    /// The system default XKB keymap.
+    SystemDefault,
+}
+
+/// Decide which keymap to use, plus the warning to log when that means ignoring
+/// XKB settings from the config.
+///
+/// EI is server-keymap-authoritative: the server interprets every keycode with its
+/// own keymap, and a sender client has no way to upload a different one. A keymap
+/// built from the config can therefore only match the server's, or make eitype
+/// send keys that type the wrong characters. So the server keymap always wins, and
+/// the config is only a fallback for servers that provide no keymap.
+fn choose_keymap_source<S>(
+    server_keymap: Option<S>,
+    config: &EiTypeConfig,
+) -> (KeymapSource<S>, Option<String>) {
+    match server_keymap {
+        Some(keymap) => {
+            let warning = config.is_specified().then(|| {
+                format!(
+                    "Ignoring XKB settings {}: the EI server provided a keymap, and the \
+                     compositor interprets every key with it, so these settings only apply \
+                     when the server provides none. To choose among the server keymap's \
+                     layouts, use --layout-index (EiTypeConfig.layout_index).",
+                    config.describe_xkb_settings()
+                )
+            });
+            (KeymapSource::Server(keymap), warning)
+        }
+        None if config.is_specified() => (KeymapSource::Config, None),
+        None => (KeymapSource::SystemDefault, None),
+    }
+}
+
+/// Compile the keymap the EI server provided for the keyboard device.
+fn compile_server_keymap(
+    xkb_context: &xkb::Context,
+    keymap_info: &reis::event::Keymap,
+) -> Result<xkb::Keymap, EiTypeError> {
+    use std::os::fd::AsFd;
+    let keymap = compile_keymap_from_fd(xkb_context, keymap_info.fd.as_fd(), keymap_info.size)?;
+
+    let num_layouts = keymap.num_layouts();
+    if num_layouts > 0 {
+        let layout_name = keymap.layout_get_name(0);
+        info!(
+            "Keymap loaded from EI server: layout=\"{}\" ({} layout(s) available)",
+            layout_name, num_layouts
+        );
+        for i in 0..num_layouts {
+            debug!("  Layout {}: \"{}\"", i, keymap.layout_get_name(i));
+        }
+    } else {
+        info!("Keymap loaded from EI server (no layout name available)");
+    }
+
+    Ok(keymap)
+}
+
+/// Compile an XKB (text v1) keymap of `size` bytes shared through `fd`, which is
+/// how the EI server sends its keymap. `fd` is duplicated, so the caller keeps it.
+fn compile_keymap_from_fd(
+    xkb_context: &xkb::Context,
+    fd: std::os::fd::BorrowedFd<'_>,
+    size: u32,
+) -> Result<xkb::Keymap, EiTypeError> {
+    use std::os::fd::FromRawFd;
+    use std::os::fd::IntoRawFd;
+    let fd_dup = rustix::io::dup(fd)
+        .map_err(|e| EiTypeError::Keymap(format!("Failed to duplicate keymap fd: {}", e)))?;
+    let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd_dup.into_raw_fd()) };
+
+    unsafe {
+        xkb::Keymap::new_from_fd(
+            xkb_context,
+            owned_fd,
+            size as usize,
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+    }
+    .map_err(|e| EiTypeError::Keymap(format!("Failed to read keymap from fd: {}", e)))?
+    .ok_or_else(|| EiTypeError::Keymap("Failed to compile keymap".to_string()))
+}
+
+/// Compile a keymap from the XKB settings in `config`.
+fn compile_config_keymap(
+    xkb_context: &xkb::Context,
+    config: &EiTypeConfig,
+) -> Result<xkb::Keymap, EiTypeError> {
+    info!(
+        "EI server provided no keymap; loading keymap from configuration: {}",
+        config.describe_xkb_settings()
+    );
+
+    xkb::Keymap::new_from_names(
+        xkb_context,
+        "",
+        config.model.as_deref().unwrap_or(""),
+        config.layout.as_deref().unwrap_or(""),
+        config.variant.as_deref().unwrap_or(""),
+        config.options.clone(),
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .ok_or_else(|| EiTypeError::Keymap("Failed to load keymap from configuration".to_string()))
+}
+
+/// Compile the system default XKB keymap.
+fn compile_default_keymap(xkb_context: &xkb::Context) -> Result<xkb::Keymap, EiTypeError> {
+    info!("EI server provided no keymap; loading system default keymap");
+
+    xkb::Keymap::new_from_names(
+        xkb_context,
+        "",
+        "",
+        "",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .ok_or_else(|| EiTypeError::Keymap("Failed to load system default keymap".to_string()))
+}
+
+// ============================================================================
 // Main EiType Struct
 // ============================================================================
+
+/// How long [`EiType::close`] waits for the EI server to process the last keys.
+/// It normally answers within a few milliseconds; the limit only keeps a server
+/// that is stuck from blocking the caller forever.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Main interface for typing text via EI protocol.
 ///
@@ -927,11 +1109,10 @@ fn connect_via_socket(path: &Path) -> Result<UnixStream, EiTypeError> {
 /// (e.g. a thread pool). The non-thread-safe xkbcommon objects are held behind an
 /// internal lock, so access is serialized automatically. See the crate-level docs
 /// for the one caveat (concurrent typing interleaves keystrokes).
-#[cfg_attr(feature = "python", pyclass)]
 pub struct EiType {
     connection: reis::event::Connection,
-    /// The EI socket, read after setup to keep up with server events
-    /// (see the `session` module).
+    /// The EI socket, read after setup to keep up with server events (see the
+    /// `session` module), and when closing to wait for the server.
     context: ei::Context,
     device: reis::event::Device,
     keyboard: ei::Keyboard,
@@ -1181,106 +1362,24 @@ impl EiType {
         ks.xkb_state = Some(state);
     }
 
+    /// Load the keymap used to turn characters into keycodes: the EI server's
+    /// keymap if it provided one, else one built from `config`, else the system
+    /// default (see `choose_keymap_source`).
     fn setup_keymap(&mut self, config: &EiTypeConfig) -> Result<(), EiTypeError> {
         let xkb_context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
 
-        if config.is_specified() {
-            let rules = "";
-            let model = config.model.as_deref().unwrap_or("");
-            let layout = config.layout.as_deref().unwrap_or("");
-            let variant = config.variant.as_deref().unwrap_or("");
-            let options = config.options.clone();
-
-            info!(
-                "Loading keymap from configuration: layout={}, variant={}, model={}",
-                if layout.is_empty() {
-                    "(default)"
-                } else {
-                    layout
-                },
-                if variant.is_empty() {
-                    "(none)"
-                } else {
-                    variant
-                },
-                if model.is_empty() { "(default)" } else { model }
-            );
-
-            let keymap = xkb::Keymap::new_from_names(
-                &xkb_context,
-                rules,
-                model,
-                layout,
-                variant,
-                options,
-                xkb::KEYMAP_COMPILE_NO_FLAGS,
-            )
-            .ok_or_else(|| {
-                EiTypeError::Keymap("Failed to load keymap from configuration".to_string())
-            })?;
-
-            let state = xkb::State::new(&keymap);
-            self.install_keymap(keymap, state);
-            return Ok(());
+        let (source, warning) = choose_keymap_source(self.device.keymap(), config);
+        if let Some(warning) = warning {
+            warn!("{}", warning);
         }
 
-        // Try to use the keymap provided by the EI server
-        if let Some(keymap_info) = self.device.keymap() {
-            use std::os::fd::FromRawFd;
-            use std::os::fd::IntoRawFd;
-            let fd_dup = rustix::io::dup(&keymap_info.fd).map_err(|e| {
-                EiTypeError::Keymap(format!("Failed to duplicate keymap fd: {}", e))
-            })?;
-            let owned_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd_dup.into_raw_fd()) };
-
-            let keymap = unsafe {
-                xkb::Keymap::new_from_fd(
-                    &xkb_context,
-                    owned_fd,
-                    keymap_info.size as usize,
-                    xkb::KEYMAP_FORMAT_TEXT_V1,
-                    xkb::KEYMAP_COMPILE_NO_FLAGS,
-                )
-            }
-            .map_err(|e| EiTypeError::Keymap(format!("Failed to read keymap from fd: {}", e)))?
-            .ok_or_else(|| EiTypeError::Keymap("Failed to compile keymap".to_string()))?;
-
-            let state = xkb::State::new(&keymap);
-
-            let num_layouts = keymap.num_layouts();
-            if num_layouts > 0 {
-                let layout_name = keymap.layout_get_name(0);
-                info!(
-                    "Keymap loaded from EI server: layout=\"{}\" ({} layout(s) available)",
-                    layout_name, num_layouts
-                );
-                for i in 0..num_layouts {
-                    debug!("  Layout {}: \"{}\"", i, keymap.layout_get_name(i));
-                }
-            } else {
-                info!("Keymap loaded from EI server (no layout name available)");
-            }
-
-            self.install_keymap(keymap, state);
-            return Ok(());
-        }
-
-        // Fallback: use system default keymap
-        info!("Loading system default keymap");
-
-        let keymap = xkb::Keymap::new_from_names(
-            &xkb_context,
-            "",
-            "",
-            "",
-            "",
-            None,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .ok_or_else(|| EiTypeError::Keymap("Failed to load system default keymap".to_string()))?;
+        let keymap = match source {
+            KeymapSource::Server(keymap_info) => compile_server_keymap(&xkb_context, keymap_info)?,
+            KeymapSource::Config => compile_config_keymap(&xkb_context, config)?,
+            KeymapSource::SystemDefault => compile_default_keymap(&xkb_context)?,
+        };
 
         let state = xkb::State::new(&keymap);
-
         self.install_keymap(keymap, state);
         Ok(())
     }
@@ -1295,14 +1394,6 @@ impl EiType {
             self.device_state = DeviceState::Emulating;
         }
         Ok(())
-    }
-
-    fn stop_emulating(&mut self) -> Result<(), EiTypeError> {
-        self.device.device().stop_emulating(self.serial);
-        if self.device_state == DeviceState::Emulating {
-            self.device_state = DeviceState::Resumed;
-        }
-        self.flush_with_retry()
     }
 
     fn send_frame(&self) -> Result<(), EiTypeError> {
@@ -1501,12 +1592,90 @@ impl EiType {
         Ok(())
     }
 
+    /// Send everything still queued, then wait until the EI server has processed
+    /// it, until `deadline` at the latest.
+    ///
+    /// `ei_connection.sync` asks the server for a callback, which it sends only
+    /// after handling every earlier request.
+    fn wait_for_server(&self, deadline: Instant) -> Result<(), EiTypeError> {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        use rustix::io::Errno;
+
+        let callback = self.connection.connection().sync(1);
+        loop {
+            // reis buffers all it reads, and the socket doesn't show as readable
+            // for messages waiting there, so handle those before polling.
+            while let Some(message) = self.context.pending_event() {
+                match message {
+                    PendingRequestResult::Request(ei::Event::Callback(
+                        done,
+                        ei::callback::Event::Done { .. },
+                    )) if done == callback => return Ok(()),
+                    PendingRequestResult::Request(ei::Event::Connection(
+                        _,
+                        ei::connection::Event::Ping { ping },
+                    )) => ping.done(0), // Sent by the flush below.
+                    PendingRequestResult::Request(ei::Event::Connection(
+                        _,
+                        ei::connection::Event::Disconnected { reason, .. },
+                    )) => {
+                        return Err(EiTypeError::Connection(format!(
+                            "the EI server ended the session ({:?})",
+                            reason
+                        )));
+                    }
+                    PendingRequestResult::ParseError(e) => {
+                        return Err(EiTypeError::Connection(e.to_string()))
+                    }
+                    other => trace!("Ignoring while closing: {:?}", other),
+                }
+            }
+
+            // Not flush_with_retry(): its own waiting would ignore the deadline.
+            // What doesn't fit in the socket yet stays queued for the next round.
+            let interest = match self.connection.flush() {
+                Ok(()) => PollFlags::IN,
+                Err(e) if e.raw_os_error() == Errno::AGAIN.raw_os_error() => {
+                    PollFlags::IN | PollFlags::OUT
+                }
+                Err(e) => return Err(EiTypeError::Connection(e.to_string())),
+            };
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(EiTypeError::Connection(
+                    "the EI server didn't answer in time".to_string(),
+                ));
+            }
+            let remaining = Timespec {
+                tv_sec: remaining.as_secs() as _,
+                tv_nsec: remaining.subsec_nanos() as _,
+            };
+            match poll(
+                &mut [PollFd::new(&self.context, interest)],
+                Some(&remaining),
+            ) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Ok(_) => {}
+                Err(e) => return Err(EiTypeError::Connection(e.to_string())),
+            }
+            // Reads nothing, without an error, if the socket is only writable.
+            self.context
+                .read()
+                .map_err(|e| EiTypeError::Connection(e.to_string()))?;
+        }
+    }
+
     /// Explicitly close the connection and release all resources.
     ///
     /// This method should be called when you're done with the EiType instance,
     /// especially before attempting to create a new connection. While the Drop
     /// implementation will clean up automatically, calling close() explicitly
     /// ensures proper cleanup and avoids potential issues with reconnection.
+    ///
+    /// It first waits until the EI server has processed every key sent, normally
+    /// a few milliseconds and at most 5 seconds. Without that, a program that
+    /// exits right after typing can lose the end of the text.
     ///
     /// After calling close(), this instance should not be used anymore.
     pub fn close(&mut self) {
@@ -1517,13 +1686,23 @@ impl EiType {
 
         debug!("Closing EiType connection");
 
-        // Release any held modifiers (only forgotten if the server has already
-        // released them by pausing or removing the keyboard)
-        let _ = self.release_modifiers();
-
-        // Stop emulating; a pause or removal has already ended it otherwise
+        // Release any held modifiers and stop emulating. These are only queued
+        // here: wait_for_server sends them, so that one deadline covers it all.
+        // If the server paused or removed the keyboard, it has done both itself.
+        let held = std::mem::take(&mut self.held_modifiers);
         if self.device_state == DeviceState::Emulating {
-            let _ = self.stop_emulating();
+            for keycode in held.into_iter().rev() {
+                debug!("Releasing held modifier keycode {}", keycode);
+                self.keyboard.key(keycode, KeyState::Released);
+                self.device.device().frame(self.serial, get_timestamp());
+            }
+            self.device.device().stop_emulating(self.serial);
+        }
+
+        // Wait for the server to catch up: GNOME drops the keys it hasn't
+        // processed yet when the process exits (#28).
+        if let Err(e) = self.wait_for_server(Instant::now() + CLOSE_TIMEOUT) {
+            warn!("The end of the typed text may be missing: {}", e);
         }
 
         // Send disconnect request to the EI server
@@ -1539,6 +1718,10 @@ impl EiType {
 
 impl Drop for EiType {
     fn drop(&mut self) {
+        // Don't release or take the GIL here, unlike in PyEiType::close(): this may
+        // run on a Rust thread that doesn't hold it, while whoever does waits for
+        // this thread. So when Python drops the last reference without close(), its
+        // other threads wait too.
         // Use close() which handles all cleanup including EI disconnect
         self.close();
     }
@@ -1548,72 +1731,238 @@ impl Drop for EiType {
 // Python Bindings
 // ============================================================================
 
+/// How long a thread that waits for its turn lets another one hold a modifier. The
+/// limit only matters if release_modifiers() never comes.
+#[cfg(feature = "python")]
+const HOLD_PATIENCE: Duration = Duration::from_secs(2);
+
+/// A connection to an EI server, for typing text and pressing keys.
+///
+/// Several threads can use it. Each call waits for its turn, so texts don't get
+/// mixed, and other Python threads run while one is in type_text() or close().
+#[cfg(feature = "python")]
+#[pyclass(name = "EiType", frozen)]
+struct PyEiType {
+    /// Only locked during a [`Turn`].
+    typer: Mutex<EiType>,
+    line: Mutex<Line>,
+    line_moved: Condvar,
+}
+
+/// Who may use the connection.
+///
+/// Calls that belong together should stay together, as far as that's possible without
+/// knowing which ones do. So a thread that waited only starts its turn once it has the
+/// GIL, which the last one may keep for its next call, and once no modifier is held.
+#[cfg(feature = "python")]
+#[derive(Default)]
+struct Line {
+    /// Whether it's a thread's turn now.
+    busy: bool,
+    /// Whether a modifier was held when the last turn ended.
+    holding: bool,
+    /// Whether the thread whose turn it is closes the connection.
+    closing: bool,
+    /// The threads waiting for their turn, the next one first. Without an order, a
+    /// thread that types in a loop could overtake the others many times.
+    waiting: VecDeque<ThreadId>,
+}
+
+/// The right to use the connection, until this is dropped.
+#[cfg(feature = "python")]
+struct Turn<'a> {
+    typer: MutexGuard<'a, EiType>,
+    connection: &'a PyEiType,
+}
+
+#[cfg(feature = "python")]
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut line = self.connection.line();
+        line.busy = false;
+        line.holding = !self.typer.held_modifiers.is_empty();
+        drop(line);
+        self.connection.line_moved.notify_all();
+    }
+}
+
+#[cfg(feature = "python")]
+impl PyEiType {
+    fn new(typer: EiType) -> Self {
+        Self {
+            typer: Mutex::new(typer),
+            line: Mutex::default(),
+            line_moved: Condvar::new(),
+        }
+    }
+
+    /// Never wait for the GIL while holding this lock: the thread that has the GIL
+    /// may be waiting for the lock.
+    fn line(&self) -> MutexGuard<'_, Line> {
+        self.line.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start_turn(&self, mut line: MutexGuard<'_, Line>) -> Turn<'_> {
+        line.busy = true;
+        drop(line);
+        Turn {
+            typer: self.typer.lock().unwrap_or_else(|e| e.into_inner()),
+            connection: self,
+        }
+    }
+
+    /// Get in line, and let other Python threads run until it's this one's turn. If a
+    /// modifier is held then, give its thread up to `patience` to release it.
+    fn wait_in_line(&self, py: Python<'_>, mut patience: Duration) -> Turn<'_> {
+        let me = std::thread::current().id();
+        self.line().waiting.push_back(me);
+        loop {
+            py.detach(|| {
+                let line = self
+                    .line_moved
+                    .wait_while(self.line(), |line| {
+                        line.busy || line.waiting.front() != Some(&me)
+                    })
+                    .unwrap_or_else(|e| e.into_inner());
+                let start = Instant::now();
+                let _ = self
+                    .line_moved
+                    .wait_timeout_while(line, patience, |line| line.holding);
+                patience = patience.saturating_sub(start.elapsed());
+            });
+            // Until this thread had the GIL again, another one may have used the
+            // connection.
+            let mut line = self.line();
+            if !line.busy && (!line.holding || patience.is_zero()) {
+                line.waiting.pop_front();
+                return self.start_turn(line);
+            }
+        }
+    }
+
+    /// Start a turn, now if possible. Raises an error if another thread is closing
+    /// the connection, or does so before it's this thread's turn.
+    ///
+    /// With `overtake`, or while a modifier is held, a free connection is taken even
+    /// if others are waiting. Such calls keep the GIL, so they can't shut the others
+    /// out for long.
+    fn turn(&self, py: Python<'_>, overtake: bool) -> PyResult<Turn<'_>> {
+        let closing = || {
+            pyo3::exceptions::PyRuntimeError::new_err("another thread is closing this connection")
+        };
+        let line = self.line();
+        if line.closing {
+            return Err(closing());
+        }
+        if !line.busy && (overtake || line.holding || line.waiting.is_empty()) {
+            return Ok(self.start_turn(line));
+        }
+        drop(line);
+        let turn = self.wait_in_line(py, HOLD_PATIENCE);
+        if turn.typer.closed {
+            return Err(closing());
+        }
+        Ok(turn)
+    }
+
+    /// Close the connection while other Python threads run. If one of them is
+    /// closing it already, wait until it has.
+    fn close_without_gil(&self, py: Python<'_>) {
+        let mut turn = self.wait_in_line(py, Duration::ZERO);
+        if !turn.typer.closed {
+            self.line().closing = true;
+            let typer = &mut *turn.typer;
+            py.detach(|| typer.close());
+            self.line().closing = false;
+        }
+    }
+}
+
+#[cfg(feature = "python")]
+fn to_py_error(e: EiTypeError) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(e.to_string())
+}
+
 #[cfg(feature = "python")]
 #[pymethods]
-impl EiType {
+impl PyEiType {
     /// Connect via the XDG RemoteDesktop portal (simple version)
+    ///
+    /// Other Python threads run meanwhile, also while the user is asked for permission.
     #[staticmethod]
     #[pyo3(signature = (config=None))]
-    fn py_connect_portal(config: Option<EiTypeConfig>) -> PyResult<Self> {
+    fn py_connect_portal(py: Python<'_>, config: Option<EiTypeConfig>) -> PyResult<Self> {
         let config = config.unwrap_or_default();
-        Self::connect_portal(config)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        py.detach(|| EiType::connect_portal(config))
+            .map(Self::new)
+            .map_err(to_py_error)
     }
 
     /// Connect via the XDG RemoteDesktop portal with token support
     #[staticmethod]
     #[pyo3(signature = (restore_token=None, config=None))]
     fn py_connect_portal_with_token(
+        py: Python<'_>,
         restore_token: Option<&str>,
         config: Option<EiTypeConfig>,
     ) -> PyResult<(Self, Option<String>)> {
         let config = config.unwrap_or_default();
-        Self::connect_portal_with_token(config, restore_token)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        py.detach(|| EiType::connect_portal_with_token(config, restore_token))
+            .map(|(typer, token)| (Self::new(typer), token))
+            .map_err(to_py_error)
     }
 
     /// Connect via a Unix socket
     #[staticmethod]
     #[pyo3(signature = (path, config=None))]
-    fn py_connect_socket(path: &str, config: Option<EiTypeConfig>) -> PyResult<Self> {
+    fn py_connect_socket(
+        py: Python<'_>,
+        path: &str,
+        config: Option<EiTypeConfig>,
+    ) -> PyResult<Self> {
         let config = config.unwrap_or_default();
-        Self::connect_socket(Path::new(path), config)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        py.detach(|| EiType::connect_socket(Path::new(path), config))
+            .map(Self::new)
+            .map_err(to_py_error)
     }
 
-    /// Type a string of text
-    #[pyo3(name = "type_text")]
-    fn py_type_text(&self, text: &str) -> PyResult<()> {
-        self.type_text(text)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    /// Type a string of text.
+    ///
+    /// Other Python threads run meanwhile, except while a modifier is held: another
+    /// thread's text must not get in before release_modifiers().
+    fn type_text(&self, py: Python<'_>, text: &str) -> PyResult<()> {
+        let turn = self.turn(py, false)?;
+        let typer = &*turn.typer;
+        if typer.held_modifiers.is_empty() {
+            py.detach(|| typer.type_text(text))
+        } else {
+            typer.type_text(text)
+        }
+        .map_err(to_py_error)
     }
 
     /// Press and release a special key
-    #[pyo3(name = "press_key")]
-    fn py_press_key(&self, key_name: &str) -> PyResult<()> {
-        self.press_key(key_name)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    fn press_key(&self, py: Python<'_>, key_name: &str) -> PyResult<()> {
+        let turn = self.turn(py, true)?;
+        turn.typer.press_key(key_name).map_err(to_py_error)
     }
 
     /// Hold a modifier key
-    #[pyo3(name = "hold_modifier")]
-    fn py_hold_modifier(&mut self, mod_name: &str) -> PyResult<()> {
-        self.hold_modifier(mod_name)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    fn hold_modifier(&self, py: Python<'_>, mod_name: &str) -> PyResult<()> {
+        let mut turn = self.turn(py, true)?;
+        turn.typer.hold_modifier(mod_name).map_err(to_py_error)
     }
 
     /// Press and release a modifier key
-    #[pyo3(name = "press_modifier")]
-    fn py_press_modifier(&self, mod_name: &str) -> PyResult<()> {
-        self.press_modifier(mod_name)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    fn press_modifier(&self, py: Python<'_>, mod_name: &str) -> PyResult<()> {
+        let turn = self.turn(py, true)?;
+        turn.typer.press_modifier(mod_name).map_err(to_py_error)
     }
 
     /// Release all held modifiers
-    #[pyo3(name = "release_modifiers")]
-    fn py_release_modifiers(&mut self) -> PyResult<()> {
-        self.release_modifiers()
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    fn release_modifiers(&self, py: Python<'_>) -> PyResult<()> {
+        let mut turn = self.turn(py, true)?;
+        turn.typer.release_modifiers().map_err(to_py_error)
     }
 
     /// Close the connection and release all resources.
@@ -1623,10 +1972,17 @@ impl EiType {
     /// destructor will clean up automatically, calling close() explicitly
     /// ensures proper cleanup and avoids potential issues with reconnection.
     ///
+    /// It first waits until the EI server has processed every key sent, normally
+    /// a few milliseconds and at most 5 seconds. Other Python threads keep
+    /// running meanwhile, which they don't if the object is only deleted. If one
+    /// of them also calls close(), that call returns once the connection is
+    /// closed. The other methods raise a RuntimeError during the wait.
+    ///
+    /// If another thread is typing, close() lets it finish its text first.
+    ///
     /// After calling close(), this instance should not be used anymore.
-    #[pyo3(name = "close")]
-    fn py_close(&mut self) {
-        self.close();
+    fn close(&self, py: Python<'_>) {
+        self.close_without_gil(py);
     }
 
     /// Context manager entry - returns self for use with `with` statement.
@@ -1644,12 +2000,13 @@ impl EiType {
     /// ```
     #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
     fn __exit__(
-        &mut self,
+        &self,
+        py: Python<'_>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
     ) -> bool {
-        self.close();
+        self.close_without_gil(py);
         false // Don't suppress exceptions
     }
 }
@@ -1657,7 +2014,7 @@ impl EiType {
 #[cfg(feature = "python")]
 #[pymodule]
 fn eitype(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<EiType>()?;
+    m.add_class::<PyEiType>()?;
     m.add_class::<EiTypeConfig>()?;
     Ok(())
 }
@@ -1746,6 +2103,202 @@ mod tests {
 
         config.layout = Some("us".to_string());
         assert!(config.is_specified());
+    }
+
+    #[test]
+    fn test_config_is_specified_by_each_xkb_setting() {
+        let configs = [
+            EiTypeConfig {
+                layout: Some("de".to_string()),
+                ..Default::default()
+            },
+            EiTypeConfig {
+                variant: Some("nodeadkeys".to_string()),
+                ..Default::default()
+            },
+            EiTypeConfig {
+                model: Some("pc105".to_string()),
+                ..Default::default()
+            },
+            EiTypeConfig {
+                options: Some("ctrl:nocaps".to_string()),
+                ..Default::default()
+            },
+        ];
+        for config in configs {
+            assert!(config.is_specified(), "{:?}", config);
+        }
+
+        // layout_index and delay_ms are not XKB keymap settings.
+        let config = EiTypeConfig {
+            layout_index: Some(1),
+            delay_ms: 10,
+            ..Default::default()
+        };
+        assert!(!config.is_specified());
+    }
+
+    /// Stand-in for the EI server's keymap in `choose_keymap_source` tests.
+    const SERVER_KEYMAP: &str = "server keymap";
+
+    fn german_config() -> EiTypeConfig {
+        EiTypeConfig {
+            layout: Some("de".to_string()),
+            variant: Some("nodeadkeys".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_keymap_source_server_keymap_overrides_config() {
+        // Regression for issue #17: the server interprets keycodes with its own
+        // keymap, so a keymap built from the config must not replace it...
+        let (source, warning) = choose_keymap_source(Some(SERVER_KEYMAP), &german_config());
+        assert_eq!(source, KeymapSource::Server(SERVER_KEYMAP));
+
+        // ...and the ignored settings are named in a warning.
+        let warning = warning.expect("ignored XKB settings should produce a warning");
+        assert!(
+            warning.contains(r#"layout="de", variant="nodeadkeys""#),
+            "{}",
+            warning
+        );
+        assert!(warning.contains("--layout-index"), "{}", warning);
+    }
+
+    #[test]
+    fn test_keymap_source_config_without_server_keymap() {
+        assert_eq!(
+            choose_keymap_source(None::<&str>, &german_config()),
+            (KeymapSource::Config, None)
+        );
+    }
+
+    #[test]
+    fn test_keymap_source_system_default_without_server_keymap_or_config() {
+        assert_eq!(
+            choose_keymap_source(None::<&str>, &EiTypeConfig::default()),
+            (KeymapSource::SystemDefault, None)
+        );
+    }
+
+    #[test]
+    fn test_keymap_source_server_keymap_without_config() {
+        assert_eq!(
+            choose_keymap_source(Some(SERVER_KEYMAP), &EiTypeConfig::default()),
+            (KeymapSource::Server(SERVER_KEYMAP), None)
+        );
+    }
+
+    #[test]
+    fn test_keymap_source_ignores_layout_index() {
+        // layout_index applies to whichever keymap is chosen, including the
+        // server's, so it neither selects the config keymap nor triggers the warning.
+        let config = EiTypeConfig {
+            layout_index: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            choose_keymap_source(Some(SERVER_KEYMAP), &config),
+            (KeymapSource::Server(SERVER_KEYMAP), None)
+        );
+        assert_eq!(
+            choose_keymap_source(None::<&str>, &config),
+            (KeymapSource::SystemDefault, None)
+        );
+    }
+
+    #[test]
+    fn test_keymap_source_warning_names_every_ignored_setting() {
+        let config = EiTypeConfig {
+            layout: Some("us".to_string()),
+            variant: Some("intl".to_string()),
+            model: Some("pc105".to_string()),
+            options: Some("ctrl:nocaps".to_string()),
+            ..Default::default()
+        };
+        let (_, warning) = choose_keymap_source(Some(SERVER_KEYMAP), &config);
+        let warning = warning.expect("ignored XKB settings should produce a warning");
+        for setting in [
+            r#"layout="us""#,
+            r#"variant="intl""#,
+            r#"model="pc105""#,
+            r#"options="ctrl:nocaps""#,
+        ] {
+            assert!(
+                warning.contains(setting),
+                "missing {}: {}",
+                setting,
+                warning
+            );
+        }
+    }
+
+    #[test]
+    fn test_compile_config_keymap_uses_layout_and_variant() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = compile_config_keymap(&context, &german_config())
+            .expect("system xkb data required for this test (install xkeyboard-config)");
+        assert_eq!(keymap.layout_get_name(0), "German (no dead keys)");
+    }
+
+    /// Put `contents` in an in-memory file, the way a compositor shares its keymap
+    /// over EI, and return the file with its size.
+    fn shared_keymap(contents: &[u8]) -> (std::fs::File, u32) {
+        use std::io::Write;
+        let fd = rustix::fs::memfd_create("eitype-test-keymap", rustix::fs::MemfdFlags::CLOEXEC)
+            .expect("memfd_create failed");
+        let mut file = std::fs::File::from(fd);
+        file.write_all(contents).expect("failed to write keymap");
+        let size = u32::try_from(contents.len()).expect("keymap too large");
+        (file, size)
+    }
+
+    #[test]
+    fn test_compile_keymap_from_fd_types_with_the_shared_keymap() {
+        use std::os::fd::AsFd;
+        // Share a serialized German keymap through an fd, NUL-terminated as
+        // compositors send it, then resolve characters the way `type_char` does.
+        let german = system_keymap("de", "");
+        let text = german.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1) + "\0";
+        let (file, size) = shared_keymap(text.as_bytes());
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = compile_keymap_from_fd(&context, file.as_fd(), size)
+            .expect("a serialized keymap should compile");
+        assert_eq!(keymap.layout_get_name(0), "German");
+        let mod_keycodes = build_keymap_modifier_map(&keymap);
+
+        // QWERTZ: 'z' is on the key US layouts label Y (evdev 21), with no modifiers.
+        let z = find_keycode_for_char('z', &keymap, 0).expect("z should be found");
+        assert_eq!((z.evdev_keycode, z.level), (21, 0));
+        assert!(modifier_keycodes_for_match(&keymap, &z, &mod_keycodes).is_empty());
+
+        // '@' is AltGr+Q: the Q key (evdev 16) at level 2, holding AltGr (evdev 100).
+        let at = find_keycode_for_char('@', &keymap, 0).expect("@ should be found");
+        assert_eq!((at.evdev_keycode, at.level), (16, 2));
+        assert_eq!(
+            modifier_keycodes_for_match(&keymap, &at, &mod_keycodes),
+            vec![100]
+        );
+    }
+
+    #[test]
+    fn test_compile_keymap_from_fd_rejects_malformed_keymap() {
+        use std::os::fd::AsFd;
+        let mut context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        // The parse errors are expected; keep libxkbcommon from printing them.
+        context.set_log_level(xkb::LogLevel::Critical);
+
+        let malformed: [&[u8]; 3] = [b"xkb_keymap { not a keymap\0", b"\0", b""];
+        for contents in malformed {
+            let (file, size) = shared_keymap(contents);
+            let result = compile_keymap_from_fd(&context, file.as_fd(), size);
+            assert!(
+                matches!(result, Err(EiTypeError::Keymap(_))),
+                "{:?} should fail to compile",
+                String::from_utf8_lossy(contents)
+            );
+        }
     }
 
     #[test]

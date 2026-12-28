@@ -11,7 +11,7 @@ A library and CLI tool for typing text using the Emulated Input (EI) protocol on
 - Direct socket connection support
 - Configurable delay between key events
 - Streaming text from stdin over a single session (`eitype -`)
-- Keyboard layout configuration via CLI or environment variables
+- Follows the compositor's keyboard layout (including multi-layout setups); CLI flags and environment variables set a fallback for EI servers that provide no keymap
 - **Python bindings** for use in Python applications
 - **Rust library** for integration into other Rust projects
 
@@ -122,6 +122,10 @@ printf 'hello\nworld\n' | eitype -
   with an error (status 1) straight away, even while waiting for input,
   instead of reconnecting, which could bring the permission dialog back.
   Input that hadn't been typed yet is not typed.
+- **Locking the screen doesn't necessarily stop the typing.** On KDE Plasma 6.6,
+  text sent while the screen is locked goes into the lock screen's password
+  field, and a newline there presses Enter, which can submit it as a failed
+  login. Stop sending text before the screen locks.
 
 ### Keeping a session open with a FIFO
 
@@ -216,33 +220,36 @@ Supported modifier names (case-insensitive):
 
 ## Keyboard Layout
 
-eitype uses XKB for keyboard layout handling. The keymap is determined in the following order:
+eitype types a character by looking it up in an XKB keymap and sending the keys that produce it. The compositor (the EI server) interprets those keys with its own keymap, and the EI protocol gives clients no way to replace it, so eitype has to use the same keymap as the compositor. It picks the keymap in this order:
 
-1. **EI server keymap** - If the EI server provides a keymap, it is used automatically
-2. **CLI/environment configuration** - If no server keymap, uses specified layout
-3. **System default** - Falls back to the system's default XKB configuration
+1. **EI server keymap** - If the EI server provides a keymap, it is always used. Layout settings passed as CLI flags or set in `EiTypeConfig` are then ignored, and eitype logs a warning that names them. The `XKB_DEFAULT_*` environment variables have no effect in this case.
+2. **Fallback settings** - Only if the server provides no keymap: a keymap built from `--layout`, `--variant`, `--model` and `--options` (or the same `EiTypeConfig` fields), combined with the `XKB_DEFAULT_*` environment variables as described [below](#environment-variables).
+3. **System default** - Otherwise, libxkbcommon's default keymap, which honors the `XKB_DEFAULT_*` environment variables.
 
-### CLI Options
+So these settings can't change the layout you type in: to type in another layout, switch layouts in your desktop settings. If the compositor's keymap has several layouts, `--layout-index` picks one (see below).
+
+### Fallback Layout Options
+
+If your EI server provides no keymap, use these options to tell eitype which layout the compositor uses:
 
 ```bash
-# Use German keyboard layout
+# The compositor uses a German layout
 eitype -l de "Hallo Welt"
 
-# Use US Dvorak layout
+# The compositor uses US Dvorak
 eitype -l us --variant dvorak "Hello"
 
 # Full XKB configuration
 eitype -l us --variant dvorak --model pc104 --options "ctrl:nocaps" "Hello"
-
-# Select a specific layout index when multiple layouts are available
-eitype --layout-index 1 "Hello"
 ```
+
+If they don't match the compositor's layout, some characters come out wrong.
 
 ### Multi-Layout Keymaps
 
-When the EI server provides a keymap with multiple layouts (e.g., Dvorak + QWERTY), eitype uses layout index 0 by default. This is typically correct since layout 0 is the first/active layout.
+The EI server's keymap can contain several layouts (e.g., Dvorak + QWERTY), and the compositor interprets keys with whichever one is active. eitype detects the active layout from the EI server. If the server doesn't report it, eitype asks GNOME, KDE, or Sway, and if that fails too, it uses the first layout (index 0).
 
-If you need to use a different layout, specify it with `--layout-index`:
+If eitype picks the wrong layout, specify it with `--layout-index`:
 
 ```bash
 # Use the second layout (index 1)
@@ -253,7 +260,7 @@ Use `-vv` to see all available layouts in the keymap.
 
 ### Environment Variables
 
-You can also set keyboard layout via environment variables (CLI options take precedence):
+The fallback can also come from the standard XKB environment variables. eitype doesn't read them itself: libxkbcommon does, only when eitype has to build a keymap because the EI server provides none, and only for settings not passed as CLI options. When the server provides a keymap, they have no effect, and eitype doesn't warn about them.
 
 - `XKB_DEFAULT_LAYOUT` - Keyboard layout (e.g., "us", "de", "fr")
 - `XKB_DEFAULT_VARIANT` - Layout variant (e.g., "dvorak", "colemak", "nodeadkeys")
@@ -261,14 +268,25 @@ You can also set keyboard layout via environment variables (CLI options take pre
 - `XKB_DEFAULT_OPTIONS` - XKB options (e.g., "ctrl:nocaps")
 - `XKB_DEFAULT_RULES` - XKB rules file
 
+CLI options take precedence over the variables, but libxkbcommon treats layout and variant as a pair:
+
+- `XKB_DEFAULT_VARIANT` only applies together with `XKB_DEFAULT_LAYOUT`, and not to a layout given with `--layout`. To use a variant with `--layout`, pass `--variant` too.
+- `--variant` only takes effect together with `--layout`.
+
 ```bash
-# Set German layout via environment
+# Fall back to a German layout via the environment
 export XKB_DEFAULT_LAYOUT=de
 eitype "Hallo"
 
-# Override with CLI
-XKB_DEFAULT_LAYOUT=de eitype -l fr "Bonjour"  # Uses French layout
+# A CLI option overrides the environment variable
+XKB_DEFAULT_LAYOUT=de eitype -l fr "Bonjour"  # French fallback instead of German
+
+# --layout doesn't inherit XKB_DEFAULT_VARIANT
+XKB_DEFAULT_LAYOUT=us XKB_DEFAULT_VARIANT=dvorak eitype -l us "Hello"  # plain US fallback
+eitype -l us --variant dvorak "Hello"                                  # US Dvorak fallback
 ```
+
+In Python and Rust, the same applies to the `layout`, `variant`, `model` and `options` fields of `EiTypeConfig`, and `layout_index` is the equivalent of `--layout-index`.
 
 ## Python Usage
 
@@ -281,7 +299,7 @@ typer.type_text("Hello from Python!")
 typer.press_key("Return")
 
 # With custom configuration
-config = EiTypeConfig(layout="de", delay_ms=10)
+config = EiTypeConfig(delay_ms=10)
 typer = EiType.connect_portal(config)
 typer.type_text("Hallo Welt!")
 
@@ -315,9 +333,14 @@ typer.type_text("No dialog this time!")
 for example, create it on one thread and call it from a thread pool — but you must
 **not** call its methods from two threads concurrently.
 
-- **From Python**, this is automatic on standard CPython: the GIL serializes every
-  call. On a free-threaded (no-GIL) interpreter the GIL no longer protects you, so
-  wrap the instance in your own lock if more than one thread can reach it.
+- **From Python**, this is automatic: each call waits for its turn, so two texts
+  never get mixed. Other threads keep running while one connects, for example while
+  the user is asked for permission, and while one is in `type_text()`, except while a
+  modifier is held. While one waits in `close()`, a second `close()` waits too, and any
+  other call raises a `RuntimeError`.
+  If several threads share an instance, use your own lock around calls that belong
+  together, such as `hold_modifier()`, `press_key()` and `release_modifiers()`.
+  Otherwise another thread's text can get in between.
 - **From Rust**, serialize access yourself (e.g. behind a `Mutex`) when sharing an
   instance across threads.
 
@@ -376,6 +399,10 @@ pixi run -e dev lint
 - Rust 1.70+
 - Python 3.10+ (only for Python bindings)
 - libxkbcommon (handled automatically by pixi, or install manually)
+
+## Known Issues
+
+- **GTK apps can reorder non-ASCII characters.** In GTK applications that use the IBus input method, characters such as `ü` or `ß` can end up at the front of the typed text, and eitype still reports success. The reordering happens in the receiving application and affects other typing tools too. It was reported on Ubuntu 24.04 (GNOME 46); IBus's maintainers couldn't reproduce it on GNOME 51 ([ibus/ibus#2934](https://github.com/ibus/ibus/issues/2934)). Starting the receiving application with `GTK_IM_MODULE=simple` avoids it. Details are in [#21](https://github.com/Adam-D-Lewis/eitype/issues/21).
 
 ## License
 

@@ -533,7 +533,7 @@ mod tests {
         let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = ignore_signal as libc::sighandler_t;
+            action.sa_sigaction = ignore_signal as *const () as libc::sighandler_t;
             libc::sigemptyset(&mut action.sa_mask);
             assert_eq!(libc::sigaction(libc::SIGUSR1, &action, &mut previous), 0);
         }

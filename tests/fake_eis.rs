@@ -229,7 +229,7 @@ impl FakeEis {
                 return;
             }
             if Instant::now() >= deadline {
-                let report = format!("{:#?}", &*seen);
+                let report = format!("{:#?}", *seen);
                 drop(seen);
                 panic!(
                     "waited {:?} for {}; the server saw {}",
