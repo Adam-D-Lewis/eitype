@@ -128,7 +128,7 @@ pub enum EiTypeError {
 /// keymap is used. `layout_index` picks among the layouts of whichever keymap is
 /// in use, including the server's.
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(feature = "python", pyclass)]
+#[cfg_attr(feature = "python", pyclass(from_py_object))]
 pub struct EiTypeConfig {
     /// XKB keyboard layout (e.g., "us", "de", "fr").
     /// Only used when the EI server provides no keymap.
@@ -2013,7 +2013,9 @@ impl PyEiType {
 }
 
 #[cfg(feature = "python")]
-#[pymodule]
+// Free-threaded Python turns the GIL back on for this module. Between hold_modifier()
+// and release_modifiers(), it keeps out most texts from other threads.
+#[pymodule(gil_used = true)]
 fn eitype(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEiType>()?;
     m.add_class::<EiTypeConfig>()?;
